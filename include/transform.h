@@ -58,6 +58,11 @@ typedef struct {
      * leaks a press to the game or to ShellUI. */
     bool     fn_consumed;       /* switched once; wait for release          */
     uint32_t fn_mask;           /* DSPLUS_PAD_* bits to strip from the frame */
+
+    /* Power-user engine: hold-toggle latches and turbo need the previous
+     * post-remap button word to find rising edges and stay in phase. */
+    uint32_t toggle_latched;    /* pad bits currently held on by a toggle    */
+    uint32_t prev_mapped_buttons; /* last frame's remapped word              */
 } dsplus_transform_t;
 
 /* Zero the state and load slot 0's built-in defaults. The caller then loads

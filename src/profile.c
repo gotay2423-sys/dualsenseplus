@@ -183,6 +183,66 @@ static int trig_mode_from_name(const char *val)
     return -1;
 }
 
+/* "CROSS,R2" for a standard-button bitmask, "none" when it is empty. The
+ * result is what both the .cfg files and the web UI show. */
+static void format_mask(char *out, size_t cap, uint16_t mask)
+{
+    size_t len = 0;
+
+    if (!out || cap == 0)
+        return;
+
+    out[0] = '\0';
+
+    for (int i = 0; i < DSPLUS_BTN_STANDARD_COUNT; i++) {
+        if (!(mask & (uint16_t)(1u << i)))
+            continue;
+
+        int n = snprintf(out + len, cap - len, "%s%s", len ? "," : "",
+                         k_button_names[i]);
+        if (n <= 0 || (size_t)n >= cap - len)
+            break;
+        len += (size_t)n;
+    }
+
+    if (len == 0)
+        snprintf(out, cap, "none");
+}
+
+/* Comma (or space) separated button names to a standard-button bitmask.
+ * Anything unknown, "none", or an Edge-only name contributes nothing, so a
+ * hand-edited line can never set a bit the pad word does not have. */
+static uint16_t parse_mask(const char *val)
+{
+    uint16_t mask = 0;
+    const char *p = val;
+
+    while (p && *p) {
+        while (*p == ' ' || *p == '\t' || *p == ',')
+            p++;
+        if (!*p)
+            break;
+
+        const char *start = p;
+        while (*p && *p != ',' && *p != ' ' && *p != '\t')
+            p++;
+
+        size_t n = (size_t)(p - start);
+        char name[DSPLUS_PROFILE_NAME_MAX];
+
+        if (n >= sizeof(name))
+            n = sizeof(name) - 1;
+        memcpy(name, start, n);
+        name[n] = '\0';
+
+        int idx = button_from_name(name);
+        if (idx >= 0 && idx < DSPLUS_BTN_STANDARD_COUNT)
+            mask |= (uint16_t)(1u << idx);
+    }
+
+    return mask;
+}
+
 static void buf_add(char *buf, size_t cap, size_t *len, const char *fmt, ...)
 {
     if (*len >= cap - 1)
@@ -236,6 +296,14 @@ static void remap_identity(int8_t *remap)
         remap[i] = (i < DSPLUS_BTN_STANDARD_COUNT) ? (int8_t)i : -1;
 }
 
+/* No second destination anywhere: every source contributes exactly its
+ * primary mapping until a profile asks for a chord. */
+static void remap2_none(int8_t *remap2)
+{
+    for (int i = 0; i < DSPLUS_BTN_COUNT; i++)
+        remap2[i] = -1;
+}
+
 void dsplus_profile_defaults(int slot, dsplus_profile_t *out)
 {
     if (!out)
@@ -243,6 +311,13 @@ void dsplus_profile_defaults(int slot, dsplus_profile_t *out)
 
     memset(out, 0, sizeof(*out));
     remap_identity(out->remap);
+    remap2_none(out->remap2);
+
+    /* Rapid-fire and hold-toggle are off until a profile turns them on; the
+     * rate keeps a valid value so the UI slider always has something to show. */
+    out->turbo_mask = 0;
+    out->turbo_hz = 10;
+    out->toggle_mask = 0;
 
     switch (slot) {
     case 1:
@@ -336,6 +411,80 @@ static void save_stick(char *buf, size_t cap, size_t *len, const char *prefix,
     buf_add(buf, cap, len, "%s_curve_adj=%d\n", prefix, s->curve_adj);
 }
 
+size_t dsplus_profile_format(int slot, const dsplus_profile_t *p, char *buf,
+                             size_t cap)
+{
+    size_t len = 0;
+
+    if (!buf || cap == 0)
+        return 0;
+
+    buf[0] = '\0';
+    if (!p)
+        return 0;
+
+    buf_add(buf, cap, &len, "# DualSensePlus+ profile %d\n", slot);
+    buf_add(buf, cap, &len, "# key=value; edits are re-read on connect\n");
+    buf_add(buf, cap, &len, "name=%s\n\n", p->name);
+
+    save_stick(buf, cap, &len, "ls", &p->ls);
+    save_stick(buf, cap, &len, "rs", &p->rs);
+
+    buf_add(buf, cap, &len, "l2_deadzone=%d\n", p->l2.deadzone_pct);
+    buf_add(buf, cap, &len, "l2_hair=%d\n", p->l2.hair_pct);
+    buf_add(buf, cap, &len, "l2_trig_mode=%s\n",
+            dsplus_trig_mode_name(p->l2.mode));
+    buf_add(buf, cap, &len, "l2_trig_start=%d\n", p->l2.start_zone);
+    buf_add(buf, cap, &len, "l2_trig_strength=%d\n", p->l2.strength);
+    buf_add(buf, cap, &len, "r2_deadzone=%d\n", p->r2.deadzone_pct);
+    buf_add(buf, cap, &len, "r2_hair=%d\n", p->r2.hair_pct);
+    buf_add(buf, cap, &len, "r2_trig_mode=%s\n",
+            dsplus_trig_mode_name(p->r2.mode));
+    buf_add(buf, cap, &len, "r2_trig_start=%d\n", p->r2.start_zone);
+    buf_add(buf, cap, &len, "r2_trig_strength=%d\n", p->r2.strength);
+
+    buf_add(buf, cap, &len, "led_r=%d\n", p->led_r);
+    buf_add(buf, cap, &len, "led_g=%d\n", p->led_g);
+    buf_add(buf, cap, &len, "led_b=%d\n\n", p->led_b);
+
+    for (int i = 0; i < DSPLUS_BTN_COUNT; i++) {
+        char key[DSPLUS_PROFILE_NAME_MAX];
+        int dst = p->remap[i];
+
+        lower_copy(key, sizeof(key), k_button_names[i]);
+        buf_add(buf, cap, &len, "remap_%s=%s\n", key,
+                (dst >= 0 && dst < DSPLUS_BTN_STANDARD_COUNT)
+                    ? k_button_names[dst]
+                    : "none");
+    }
+
+    /* The chord table repeats the same source names, one line per source. */
+    for (int i = 0; i < DSPLUS_BTN_COUNT; i++) {
+        char key[DSPLUS_PROFILE_NAME_MAX];
+        int dst = p->remap2[i];
+
+        lower_copy(key, sizeof(key), k_button_names[i]);
+        buf_add(buf, cap, &len, "remap2_%s=%s\n", key,
+                (dst >= 0 && dst < DSPLUS_BTN_STANDARD_COUNT)
+                    ? k_button_names[dst]
+                    : "none");
+    }
+
+    {
+        char mask[128];
+
+        buf_add(buf, cap, &len, "turbo_hz=%d\n", p->turbo_hz);
+
+        format_mask(mask, sizeof(mask), p->turbo_mask);
+        buf_add(buf, cap, &len, "turbo_mask=%s\n", mask);
+
+        format_mask(mask, sizeof(mask), p->toggle_mask);
+        buf_add(buf, cap, &len, "toggle_mask=%s\n", mask);
+    }
+
+    return len;
+}
+
 int dsplus_profile_save(int slot, const dsplus_profile_t *p)
 {
     if (!p || slot < 0 || slot >= DSPLUS_PROFILE_SLOTS)
@@ -343,45 +492,10 @@ int dsplus_profile_save(int slot, const dsplus_profile_t *p)
 
     char path[DSPLUS_PROFILE_PATH_MAX];
     char buf[DSPLUS_PROFILE_FILE_MAX];
-    size_t len = 0;
 
     slot_path(slot, path, sizeof(path));
-    buf[0] = '\0';
 
-    buf_add(buf, sizeof(buf), &len, "# DualSensePlus+ profile %d\n", slot);
-    buf_add(buf, sizeof(buf), &len, "# key=value; edits are re-read on connect\n");
-    buf_add(buf, sizeof(buf), &len, "name=%s\n\n", p->name);
-
-    save_stick(buf, sizeof(buf), &len, "ls", &p->ls);
-    save_stick(buf, sizeof(buf), &len, "rs", &p->rs);
-
-    buf_add(buf, sizeof(buf), &len, "l2_deadzone=%d\n", p->l2.deadzone_pct);
-    buf_add(buf, sizeof(buf), &len, "l2_hair=%d\n", p->l2.hair_pct);
-    buf_add(buf, sizeof(buf), &len, "l2_trig_mode=%s\n",
-            dsplus_trig_mode_name(p->l2.mode));
-    buf_add(buf, sizeof(buf), &len, "l2_trig_start=%d\n", p->l2.start_zone);
-    buf_add(buf, sizeof(buf), &len, "l2_trig_strength=%d\n", p->l2.strength);
-    buf_add(buf, sizeof(buf), &len, "r2_deadzone=%d\n", p->r2.deadzone_pct);
-    buf_add(buf, sizeof(buf), &len, "r2_hair=%d\n", p->r2.hair_pct);
-    buf_add(buf, sizeof(buf), &len, "r2_trig_mode=%s\n",
-            dsplus_trig_mode_name(p->r2.mode));
-    buf_add(buf, sizeof(buf), &len, "r2_trig_start=%d\n", p->r2.start_zone);
-    buf_add(buf, sizeof(buf), &len, "r2_trig_strength=%d\n", p->r2.strength);
-
-    buf_add(buf, sizeof(buf), &len, "led_r=%d\n", p->led_r);
-    buf_add(buf, sizeof(buf), &len, "led_g=%d\n", p->led_g);
-    buf_add(buf, sizeof(buf), &len, "led_b=%d\n\n", p->led_b);
-
-    for (int i = 0; i < DSPLUS_BTN_COUNT; i++) {
-        char key[DSPLUS_PROFILE_NAME_MAX];
-        int dst = p->remap[i];
-
-        lower_copy(key, sizeof(key), k_button_names[i]);
-        buf_add(buf, sizeof(buf), &len, "remap_%s=%s\n", key,
-                (dst >= 0 && dst < DSPLUS_BTN_STANDARD_COUNT)
-                    ? k_button_names[dst]
-                    : "none");
-    }
+    size_t len = dsplus_profile_format(slot, p, buf, sizeof(buf));
 
     int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0666);
     if (fd < 0) {
@@ -421,20 +535,22 @@ static void apply_stick(dsplus_stick_cfg_t *s, const char *key,
         s->curve_adj = clamp_int(parse_int(val, s->curve_adj), -5, 5);
 }
 
-static void apply_remap(dsplus_profile_t *p, const char *key, const char *val)
+/* Applies one remap line to the primary or the chord table. Both use the same
+ * source and destination names; only the array differs. */
+static void apply_remap(int8_t *table, const char *key, const char *val)
 {
     for (int i = 0; i < DSPLUS_BTN_COUNT; i++) {
         if (!ieq(key, k_button_names[i]))
             continue;
 
         if (ieq(val, "none") || ieq(val, "")) {
-            p->remap[i] = -1;
+            table[i] = -1;
             return;
         }
 
         int dst = button_from_name(val);
         if (dst >= 0 && dst < DSPLUS_BTN_STANDARD_COUNT)
-            p->remap[i] = (int8_t)dst;
+            table[i] = (int8_t)dst;
         return;
     }
 }
@@ -514,8 +630,27 @@ static void apply_kv(dsplus_profile_t *p, const char *key, const char *val)
         return;
     }
 
+    if (ieq(key, "turbo_hz")) {
+        p->turbo_hz = clamp_int(parse_int(val, p->turbo_hz), 2, 25);
+        return;
+    }
+    if (ieq(key, "turbo_mask")) {
+        p->turbo_mask = parse_mask(val);
+        return;
+    }
+    if (ieq(key, "toggle_mask")) {
+        p->toggle_mask = parse_mask(val);
+        return;
+    }
+
+    /* Chord lines are checked first: "remap2_x" would never match "remap_",
+     * but keeping the more specific prefix ahead makes that explicit. */
+    if (starts_with_ci(key, "remap2_")) {
+        apply_remap(p->remap2, key + 7, val);
+        return;
+    }
     if (starts_with_ci(key, "remap_"))
-        apply_remap(p, key + 6, val);
+        apply_remap(p->remap, key + 6, val);
 }
 
 static void apply_line(dsplus_profile_t *p, char *line)

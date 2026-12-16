@@ -140,6 +140,9 @@ void dsplus_transform_init(dsplus_transform_t *t)
 
     t->rest_lx = t->rest_ly = DSPLUS_STICK_CENTRE;
     t->rest_rx = t->rest_ry = DSPLUS_STICK_CENTRE;
+
+    t->toggle_latched = 0;
+    t->prev_mapped_buttons = 0;
 }
 
 void dsplus_transform_load_profile(dsplus_transform_t *t, int slot)
@@ -150,6 +153,11 @@ void dsplus_transform_load_profile(dsplus_transform_t *t, int slot)
     /* Load always fills every field: defaults first, then the file. */
     dsplus_profile_load(slot, &t->profile);
     t->slot = slot;
+
+    /* A new slot has its own toggle and turbo tables, so a latch from the old
+     * one must not carry over and keep a button held down. */
+    t->toggle_latched = 0;
+    t->prev_mapped_buttons = 0;
 }
 
 void dsplus_transform_restart_baseline(dsplus_transform_t *t, uint64_t now_ms)
@@ -171,6 +179,11 @@ void dsplus_transform_restart_baseline(dsplus_transform_t *t, uint64_t now_ms)
 
     t->fn_consumed = false;
     t->fn_mask = 0;
+
+    /* Toggles are per-session like the hold timer: a reconnect starts with
+     * nothing latched and no stale edge history. */
+    t->toggle_latched = 0;
+    t->prev_mapped_buttons = 0;
 }
 
 static int average_or_centre(uint32_t sum, uint32_t count)
@@ -341,7 +354,8 @@ static uint32_t map_dpad(uint8_t hat)
 }
 
 /* One pass over the profile's remap table: a source button contributes the
- * destination's bit, sources mapped to none contribute nothing. */
+ * primary destination's bit plus, when set, the chord destination's bit.
+ * Sources mapped to none contribute nothing. */
 static uint32_t build_buttons(const dsplus_profile_t *p,
                               const dsplus_input_t *in)
 {
@@ -349,13 +363,23 @@ static uint32_t build_buttons(const dsplus_profile_t *p,
 
     for (int source = 0; source < DSPLUS_BTN_COUNT; source++) {
         int dest = p->remap[source];
+        int dest2 = p->remap2[source];
 
-        if (dest < 0 || dest >= DSPLUS_BTN_STANDARD_COUNT)
+        bool has_dest = (dest >= 0 && dest < DSPLUS_BTN_STANDARD_COUNT);
+        bool has_dest2 = (dest2 >= 0 && dest2 < DSPLUS_BTN_STANDARD_COUNT);
+
+        if (!has_dest && !has_dest2)
             continue;
         if (!source_pressed(in, source))
             continue;
 
-        buttons |= pad_bit_for(dest);
+        if (has_dest)
+            buttons |= pad_bit_for(dest);
+
+        /* Optional chord: one paddle or one button presses two pad buttons,
+         * e.g. EDGE_RB -> CIRCLE + R2. */
+        if (has_dest2)
+            buttons |= pad_bit_for(dest2);
     }
 
     return buttons | map_dpad(in->hat);
@@ -500,6 +524,62 @@ bool dsplus_transform_apply(dsplus_transform_t *t, const dsplus_input_t *in,
         frame.buttons &= ~(DSPLUS_PAD_L3 | DSPLUS_PAD_R3);
 
     /* Same rule for the Edge shortcut's face button. */
+    if (t->fn_mask)
+        frame.buttons &= ~t->fn_mask;
+
+    /* ---- Hold-toggle and turbo, on the post-remap word -------------------
+     *
+     * Both features watch what the player actually presses, so a toggle on
+     * CROSS follows CROSS even when the profile moved CROSS somewhere else.
+     * `mapped` is the frame before either feature touches it, which is what
+     * the next frame's rising-edge test compares against. */
+    {
+        uint32_t mapped = frame.buttons;
+
+        for (int i = 0; i < DSPLUS_BTN_STANDARD_COUNT; i++) {
+            uint32_t bit = pad_bit_for(i);
+
+            if (t->profile.toggle_mask & (uint16_t)(1u << i)) {
+                /* Rising edge flips the latch; holding the button does not
+                 * keep flipping it. */
+                if ((mapped & bit) && !(t->prev_mapped_buttons & bit))
+                    t->toggle_latched ^= bit;
+
+                if (t->toggle_latched & bit)
+                    frame.buttons |= bit;
+                else
+                    frame.buttons &= ~bit;
+            } else {
+                t->toggle_latched &= ~bit;
+            }
+        }
+
+        t->prev_mapped_buttons = mapped;
+
+        if (t->profile.turbo_mask != 0) {
+            int hz = clamp_int(t->profile.turbo_hz, 2, 25);
+            uint64_t half_ms = 500u / (uint64_t)hz;
+
+            if (half_ms == 0)
+                half_ms = 1;
+
+            /* On/off in equal halves of one period, derived from the clock so
+             * the rate does not depend on the report interval. */
+            bool high = ((now_ms / half_ms) % 2u) == 0;
+
+            if (!high) {
+                for (int i = 0; i < DSPLUS_BTN_STANDARD_COUNT; i++) {
+                    if (t->profile.turbo_mask & (uint16_t)(1u << i))
+                        frame.buttons &= ~pad_bit_for(i);
+                }
+            }
+        }
+    }
+
+    /* Neither feature may leak a suppressed shortcut, so the masks are
+     * re-applied last. */
+    if (t->combo_held)
+        frame.buttons &= ~(DSPLUS_PAD_L3 | DSPLUS_PAD_R3);
     if (t->fn_mask)
         frame.buttons &= ~t->fn_mask;
 

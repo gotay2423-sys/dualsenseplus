@@ -108,6 +108,17 @@ typedef struct {
     uint8_t               led_b;
     int8_t                remap[DSPLUS_BTN_COUNT]; /* source -> destination,
                                                     * -1 = not emitted      */
+
+    /* Optional second destination per source, so one paddle or one button can
+     * hold a two-button chord. -1 = none, otherwise 0..13 like remap. */
+    int8_t                remap2[DSPLUS_BTN_COUNT];
+
+    /* Rapid-fire (turbo) and hold-toggle masks over the 14 standard buttons,
+     * bit i = standard button i. Both are applied after remapping, so they
+     * follow the destination the player actually presses. */
+    uint16_t              turbo_mask;
+    int                   turbo_hz;      /* 2..25, default 10                */
+    uint16_t              toggle_mask;
 } dsplus_profile_t;
 
 /* Built-in profile for a slot: 0 Default, 1 FPS Crisp, 2 Anti-Drift,
@@ -125,6 +136,13 @@ int dsplus_profile_load(int slot, dsplus_profile_t *out);
 
 /* Write one slot as key=value text. Returns 0 on success. */
 int dsplus_profile_save(int slot, const dsplus_profile_t *p);
+
+/* Render a slot as the same key=value text the files hold, into buf. Always
+ * NUL terminates and never writes past cap; returns the number of bytes
+ * written (excluding the terminator). Used by the file saver and by
+ * GET /api/export so both can never disagree about the format. */
+size_t dsplus_profile_format(int slot, const dsplus_profile_t *p,
+                             char *buf, size_t cap);
 
 /* Apply key=value text (the same format the .cfg files use) on top of an
  * already populated profile. Used by the local web UI so the HTTP layer never

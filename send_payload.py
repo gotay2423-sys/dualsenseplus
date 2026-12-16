@@ -123,10 +123,18 @@ def follow_output(sock: socket.socket) -> None:
     out = sys.stdout.buffer
     print("--- following payload output, Ctrl+C to stop ---", flush=True)
 
-    sock.settimeout(None)
+    # A 0.5 s timeout keeps Winsock's blocking recv() interruptible: on Windows
+    # Ctrl+C is only handled once recv() returns, so a blocking read would sit
+    # there until the next packet instead of stopping on the keypress.
+    sock.settimeout(0.5)
     try:
         while True:
-            chunk = sock.recv(4096)
+            try:
+                chunk = sock.recv(4096)
+            except (TimeoutError, socket.timeout):
+                # Nothing pending yet; loop so the interpreter can raise
+                # KeyboardInterrupt within half a second of the keypress.
+                continue
             if not chunk:
                 print("--- connection closed by the payload host ---", flush=True)
                 return

@@ -45,7 +45,7 @@
 
 #define DSPLUS_WEBUI_REQ_MAX   12288
 #define DSPLUS_WEBUI_BODY_MAX  8192
-#define DSPLUS_WEBUI_JSON_MAX  8192
+#define DSPLUS_WEBUI_JSON_MAX  10240
 #define DSPLUS_WEBUI_POLL_MS   200   /* accept() wake-up granularity        */
 
 typedef struct {
@@ -383,7 +383,19 @@ static size_t json_profile(char *out, size_t cap, size_t len, int slot,
     for (int i = 0; i < DSPLUS_BTN_COUNT; i++)
         len = jadd(out, cap, len, "%d%s", (int)p->remap[i],
                    (i + 1 < DSPLUS_BTN_COUNT) ? "," : "");
-    len = jadd(out, cap, len, "]}");
+
+    /* Chord table travels as the same length, indexed by source, so the page
+     * can pair it with the primary selects without a second key. */
+    len = jadd(out, cap, len, "],\"remap2\":[");
+    for (int i = 0; i < DSPLUS_BTN_COUNT; i++)
+        len = jadd(out, cap, len, "%d%s", (int)p->remap2[i],
+                   (i + 1 < DSPLUS_BTN_COUNT) ? "," : "");
+
+    len = jadd(out, cap, len,
+               "],\"turbo\":{\"mask\":%u,\"hz\":%d},"
+               "\"toggle\":{\"mask\":%u}}",
+               (unsigned)p->turbo_mask, p->turbo_hz,
+               (unsigned)p->toggle_mask);
 
     return len;
 }
@@ -488,6 +500,39 @@ static void handle_state(int fd)
 {
     size_t len = build_state_json(g_json, sizeof(g_json));
     respond(fd, 200, "OK", "application/json", g_json, len);
+}
+
+/* ---- Profile export -----------------------------------------------------
+ *
+ * Renders one slot with the same formatter dsplus_profile_save() writes, so an
+ * exported file can be imported straight back through /api/save. The body uses
+ * g_json as scratch: the server is single threaded, and respond() has copied
+ * it onto the socket before this returns. A missing ?slot= means the slot the
+ * controller is running right now.
+ */
+static void handle_export(int fd, const char *query)
+{
+    dsplus_profile_t p;
+    int slot;
+
+    if (query_slot(query, &slot) != 0) {
+        pthread_mutex_lock(&g_state.lock);
+        slot = g_state.active_slot;
+        pthread_mutex_unlock(&g_state.lock);
+    }
+
+    if (slot < 0 || slot >= DSPLUS_PROFILE_SLOTS)
+        slot = 0;
+
+    pthread_mutex_lock(&g_state.lock);
+    p = g_state.profiles[slot];
+    pthread_mutex_unlock(&g_state.lock);
+
+    size_t len = dsplus_profile_format(slot, &p, g_json, sizeof(g_json));
+
+    DSPLUS_LOG("webui export slot=%d bytes=%u", slot, (unsigned)len);
+
+    respond(fd, 200, "OK", "text/plain; charset=utf-8", g_json, len);
 }
 
 static void handle_select(int fd, int blen, const char *query,
@@ -852,6 +897,11 @@ static void handle_client(int fd)
 
     if (is_get && strcmp(target, "/api/state") == 0) {
         handle_state(fd);
+        return;
+    }
+
+    if (is_get && strcmp(target, "/api/export") == 0) {
+        handle_export(fd, qs);
         return;
     }
 
