@@ -48,6 +48,19 @@
 #define DSPLUS_OUT_LIGHTBAR_GREEN   46
 #define DSPLUS_OUT_LIGHTBAR_BLUE    47
 
+/* Adaptive trigger blocks inside the same report: 11 bytes each, right trigger
+ * first. The valid0 bits in byte 1 tell the firmware to apply them. */
+#define DSPLUS_OUT_R_TRIG_ENABLE    0x04
+#define DSPLUS_OUT_L_TRIG_ENABLE    0x08
+#define DSPLUS_OUT_R_TRIG_OFF       11
+#define DSPLUS_OUT_L_TRIG_OFF       22
+#define DSPLUS_OUT_TRIG_BLOCK_LEN   11
+
+/* Trigger effect modes, as the controller's own effect encoder expects them. */
+#define DSPLUS_OUT_TRIG_OFF_MODE    0x05
+#define DSPLUS_OUT_TRIG_FEEDBACK    0x21
+#define DSPLUS_OUT_TRIG_WEAPON      0x25
+
 /* valid_flag1 bits: enable the lightbar and the player indicator only, so
  * rumble and the adaptive triggers stay exactly as the game left them. */
 #define DSPLUS_OUT_LIGHTBAR_ENABLE  0x04
@@ -328,16 +341,101 @@ int dsplus_hid_read_nvs_status(dsplus_ugen_t *dev, dsplus_nvs_status_t *out)
 #endif
 }
 
-/* ---- Output report 0x02: lightbar and player LEDs -----------------------
+/* ---- Output report 0x02: lightbar, player LEDs, adaptive triggers --------
  *
  * The PlayStation button LED ring belongs to the firmware, which drives it
- * from the player assignment; this report only sets the lightbar colour and
- * the five player LEDs from the active profile. Every other byte stays zero
- * and the valid flags cover just these two features, so a game that is using
- * rumble or trigger effects does not see its state overwritten.
+ * from the player assignment; this report sets the lightbar colour, the five
+ * player LEDs and, when a profile asks for it, the L2/R2 adaptive trigger
+ * effect. Rumble and audio bytes stay zero with their valid bits clear, and a
+ * trigger whose pointer is NULL keeps its valid bit clear too, so a game's own
+ * effect is not overwritten by a lights-only update.
  */
-int dsplus_hid_set_leds(dsplus_ugen_t *dev, uint8_t r, uint8_t g, uint8_t b,
-                        uint8_t player_mask)
+/* Encode one 11-byte adaptive trigger block.
+ *
+ * OFF is not "all zeroes": the firmware reads a 0x05 mode byte as "no effect",
+ * which is what clears an effect a game left behind. HAIR_WALL and RIGID both
+ * use the 10-zone Feedback effect (0x21): a 16-bit active-zone mask plus ten
+ * 3-bit force factors packed into 30 of the 32 force bits. CLICK_STOP uses
+ * Weapon (0x25): two active zone bits and one force byte.
+ *
+ * start_zone/strength are clamped here rather than trusted, because the values
+ * arrive from a hand-editable config file and from the web form. */
+static void encode_trigger_block(uint8_t blk[DSPLUS_OUT_TRIG_BLOCK_LEN],
+                                 dsplus_trig_mode_t mode,
+                                 int start_zone, int strength)
+{
+    uint8_t fv;
+
+    memset(blk, 0, DSPLUS_OUT_TRIG_BLOCK_LEN);
+
+    if (strength < 1)
+        strength = 1;
+    if (strength > 8)
+        strength = 8;
+    fv = (uint8_t)((strength - 1) & 0x07);
+
+    switch (mode) {
+    case DSPLUS_TRIG_HAIR_WALL:
+    case DSPLUS_TRIG_RIGID: {
+        int pos = (mode == DSPLUS_TRIG_RIGID) ? 0 : start_zone;
+        uint16_t active = 0;
+        uint32_t forces = 0;
+
+        if (pos < 0)
+            pos = 0;
+        if (pos > 9)
+            pos = 9;
+
+        for (int i = pos; i < 10; i++) {
+            active |= (uint16_t)(1u << i);
+            forces |= ((uint32_t)fv << (3 * i));
+        }
+
+        blk[0] = DSPLUS_OUT_TRIG_FEEDBACK;
+        blk[1] = (uint8_t)(active & 0xFF);
+        blk[2] = (uint8_t)((active >> 8) & 0xFF);
+        blk[3] = (uint8_t)(forces & 0xFF);
+        blk[4] = (uint8_t)((forces >> 8) & 0xFF);
+        blk[5] = (uint8_t)((forces >> 16) & 0xFF);
+        blk[6] = (uint8_t)((forces >> 24) & 0xFF);
+        break;
+    }
+
+    case DSPLUS_TRIG_CLICK_STOP: {
+        int start = start_zone;
+        int end;
+        uint16_t zones;
+
+        if (start < 2)
+            start = 2;
+        if (start > 7)
+            start = 7;
+        end = start + 1;
+        if (end < 3)
+            end = 3;
+        if (end > 8)
+            end = 8;
+
+        zones = (uint16_t)((1u << start) | (1u << end));
+
+        blk[0] = DSPLUS_OUT_TRIG_WEAPON;
+        blk[1] = (uint8_t)(zones & 0xFF);
+        blk[2] = (uint8_t)((zones >> 8) & 0xFF);
+        blk[3] = fv;
+        break;
+    }
+
+    case DSPLUS_TRIG_OFF:
+    default:
+        blk[0] = DSPLUS_OUT_TRIG_OFF_MODE;
+        break;
+    }
+}
+
+int dsplus_hid_set_output(dsplus_ugen_t *dev, uint8_t r, uint8_t g, uint8_t b,
+                          uint8_t player_mask,
+                          const dsplus_trigger_cfg_t *l2,
+                          const dsplus_trigger_cfg_t *r2)
 {
     uint8_t rpt[DSPLUS_OUT_REPORT_LEN];
     int rc;
@@ -359,17 +457,42 @@ int dsplus_hid_set_leds(dsplus_ugen_t *dev, uint8_t r, uint8_t g, uint8_t b,
     rpt[DSPLUS_OUT_LIGHTBAR_GREEN] = g;
     rpt[DSPLUS_OUT_LIGHTBAR_BLUE]  = b;
 
+    /* Trigger blocks ride in the same report, each with its own valid bit, so
+     * a profile change and its trigger effects land in one transfer. */
+    if (r2) {
+        rpt[DSPLUS_OUT_VALID0] |= DSPLUS_OUT_R_TRIG_ENABLE;
+        encode_trigger_block(&rpt[DSPLUS_OUT_R_TRIG_OFF], r2->mode,
+                             r2->start_zone, r2->strength);
+    }
+
+    if (l2) {
+        rpt[DSPLUS_OUT_VALID0] |= DSPLUS_OUT_L_TRIG_ENABLE;
+        encode_trigger_block(&rpt[DSPLUS_OUT_L_TRIG_OFF], l2->mode,
+                             l2->start_zone, l2->strength);
+    }
+
     /* Exact endpoint outcome in the log: the only way to tell a working ep3
      * write from a silent one on a unit that shows no light change. */
     errno = 0;
     rc = dsplus_ugen_write(dev, rpt, sizeof(rpt));
     xerr = errno;
 
-    DSPLUS_LOG("output 0x02 LEDs: rc=%d errno=%d rgb=(%u,%u,%u) player=0x%02X",
+    DSPLUS_LOG("output 0x02: rc=%d errno=%d rgb=(%u,%u,%u) player=0x%02X "
+               "L2=%s(%d,%d) R2=%s(%d,%d)",
                rc, xerr, (unsigned)r, (unsigned)g, (unsigned)b,
-               (unsigned)(player_mask & 0x1F));
+               (unsigned)(player_mask & 0x1F),
+               l2 ? dsplus_trig_mode_name(l2->mode) : "unset",
+               l2 ? l2->start_zone : 0, l2 ? l2->strength : 0,
+               r2 ? dsplus_trig_mode_name(r2->mode) : "unset",
+               r2 ? r2->start_zone : 0, r2 ? r2->strength : 0);
 
     return rc < 0 ? -1 : 0;
+}
+
+int dsplus_hid_set_leds(dsplus_ugen_t *dev, uint8_t r, uint8_t g, uint8_t b,
+                        uint8_t player_mask)
+{
+    return dsplus_hid_set_output(dev, r, g, b, player_mask, NULL, NULL);
 }
 
 /* ---- Phase 3B: hardware stick calibration -------------------------------

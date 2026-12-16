@@ -46,6 +46,10 @@ static const char *const k_button_names[DSPLUS_BTN_COUNT] = {
     "EDGE_LB", "EDGE_RB", "EDGE_FN_L", "EDGE_FN_R"
 };
 
+static const char *const k_trig_mode_names[DSPLUS_TRIG_MODE_COUNT] = {
+    "OFF", "HAIR_WALL", "CLICK_STOP", "RIGID"
+};
+
 const char *dsplus_curve_name(dsplus_curve_t curve)
 {
     if ((int)curve < 0 || (int)curve >= DSPLUS_CURVE_COUNT)
@@ -58,6 +62,13 @@ const char *dsplus_button_name(dsplus_button_t button)
     if ((int)button < 0 || (int)button >= DSPLUS_BTN_COUNT)
         return k_button_names[DSPLUS_BTN_CROSS];
     return k_button_names[button];
+}
+
+const char *dsplus_trig_mode_name(dsplus_trig_mode_t mode)
+{
+    if ((int)mode < 0 || (int)mode >= DSPLUS_TRIG_MODE_COUNT)
+        return k_trig_mode_names[DSPLUS_TRIG_OFF];
+    return k_trig_mode_names[mode];
 }
 
 /* ---- Small text helpers ------------------------------------------------- */
@@ -162,6 +173,16 @@ static int button_from_name(const char *val)
     return -1;
 }
 
+/* Returns the trigger mode, or -1 when the name is unknown. */
+static int trig_mode_from_name(const char *val)
+{
+    for (int i = 0; i < DSPLUS_TRIG_MODE_COUNT; i++) {
+        if (ieq(val, k_trig_mode_names[i]))
+            return i;
+    }
+    return -1;
+}
+
 static void buf_add(char *buf, size_t cap, size_t *len, const char *fmt, ...)
 {
     if (*len >= cap - 1)
@@ -204,6 +225,9 @@ static void trigger_defaults(dsplus_trigger_cfg_t *t, int deadzone, int hair)
 {
     t->deadzone_pct = deadzone;
     t->hair_pct = hair;
+    t->mode = DSPLUS_TRIG_OFF;
+    t->start_zone = 2;
+    t->strength = 8;
 }
 
 static void remap_identity(int8_t *remap)
@@ -230,6 +254,15 @@ void dsplus_profile_defaults(int slot, dsplus_profile_t *out)
         stick_defaults(&out->rs, 5, DSPLUS_CURVE_QUICK, false);
         trigger_defaults(&out->l2, 0, 20);
         trigger_defaults(&out->r2, 0, 20);
+
+        /* The one hardware-trigger profile: a short take-up wall on L2 and a
+         * single click stop on R2, both at full strength. */
+        out->l2.mode = DSPLUS_TRIG_HAIR_WALL;
+        out->l2.start_zone = 2;
+        out->l2.strength = 8;
+        out->r2.mode = DSPLUS_TRIG_CLICK_STOP;
+        out->r2.start_zone = 2;
+        out->r2.strength = 8;
         break;
 
     case 2:
@@ -324,8 +357,16 @@ int dsplus_profile_save(int slot, const dsplus_profile_t *p)
 
     buf_add(buf, sizeof(buf), &len, "l2_deadzone=%d\n", p->l2.deadzone_pct);
     buf_add(buf, sizeof(buf), &len, "l2_hair=%d\n", p->l2.hair_pct);
+    buf_add(buf, sizeof(buf), &len, "l2_trig_mode=%s\n",
+            dsplus_trig_mode_name(p->l2.mode));
+    buf_add(buf, sizeof(buf), &len, "l2_trig_start=%d\n", p->l2.start_zone);
+    buf_add(buf, sizeof(buf), &len, "l2_trig_strength=%d\n", p->l2.strength);
     buf_add(buf, sizeof(buf), &len, "r2_deadzone=%d\n", p->r2.deadzone_pct);
     buf_add(buf, sizeof(buf), &len, "r2_hair=%d\n", p->r2.hair_pct);
+    buf_add(buf, sizeof(buf), &len, "r2_trig_mode=%s\n",
+            dsplus_trig_mode_name(p->r2.mode));
+    buf_add(buf, sizeof(buf), &len, "r2_trig_start=%d\n", p->r2.start_zone);
+    buf_add(buf, sizeof(buf), &len, "r2_trig_strength=%d\n", p->r2.strength);
 
     buf_add(buf, sizeof(buf), &len, "led_r=%d\n", p->led_r);
     buf_add(buf, sizeof(buf), &len, "led_g=%d\n", p->led_g);
@@ -423,12 +464,40 @@ static void apply_kv(dsplus_profile_t *p, const char *key, const char *val)
         p->l2.hair_pct = clamp_int(parse_int(val, p->l2.hair_pct), 5, 100);
         return;
     }
+    if (ieq(key, "l2_trig_mode")) {
+        int m = trig_mode_from_name(val);
+        if (m >= 0)
+            p->l2.mode = (dsplus_trig_mode_t)m;
+        return;
+    }
+    if (ieq(key, "l2_trig_start")) {
+        p->l2.start_zone = clamp_int(parse_int(val, p->l2.start_zone), 0, 9);
+        return;
+    }
+    if (ieq(key, "l2_trig_strength")) {
+        p->l2.strength = clamp_int(parse_int(val, p->l2.strength), 1, 8);
+        return;
+    }
     if (ieq(key, "r2_deadzone")) {
         p->r2.deadzone_pct = clamp_int(parse_int(val, p->r2.deadzone_pct), 0, 50);
         return;
     }
     if (ieq(key, "r2_hair")) {
         p->r2.hair_pct = clamp_int(parse_int(val, p->r2.hair_pct), 5, 100);
+        return;
+    }
+    if (ieq(key, "r2_trig_mode")) {
+        int m = trig_mode_from_name(val);
+        if (m >= 0)
+            p->r2.mode = (dsplus_trig_mode_t)m;
+        return;
+    }
+    if (ieq(key, "r2_trig_start")) {
+        p->r2.start_zone = clamp_int(parse_int(val, p->r2.start_zone), 0, 9);
+        return;
+    }
+    if (ieq(key, "r2_trig_strength")) {
+        p->r2.strength = clamp_int(parse_int(val, p->r2.strength), 1, 8);
         return;
     }
 

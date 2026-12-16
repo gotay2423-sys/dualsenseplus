@@ -26,6 +26,7 @@
 #include <stddef.h>
 
 #include "dsplus_config.h"
+#include "profile.h"
 #include "usb_ugen.h"
 
 typedef enum {
@@ -87,11 +88,19 @@ int dsplus_hid_read_fw_info(dsplus_ugen_t *dev, dsplus_fw_info_t *out);
 /* Read-only NVS lock status. Mutex protected, 1000 ms budget. */
 int dsplus_hid_read_nvs_status(dsplus_ugen_t *dev, dsplus_nvs_status_t *out);
 
-/* Lightbar colour and player LEDs through USB Output Report 0x02 on the
- * Interrupt OUT endpoint. Only the lightbar/player bits are marked valid, so
- * rumble and the adaptive triggers are left exactly as the game set them.
+/* One Output Report 0x02 on the Interrupt OUT endpoint, combining the lightbar
+ * colour, the player LEDs and (optionally) the L2/R2 adaptive trigger effect.
+ * Passing NULL for a trigger leaves that trigger's block untouched and its
+ * valid bit clear, so a game's own effect keeps running; passing a config with
+ * mode DSPLUS_TRIG_OFF explicitly turns the effect off ("0x05" block).
  * player_mask is the 5-LED bitmask (0x04 = LED 1 ... 0x1B = all four).
  * Returns 0 when the report was handed to the endpoint, -1 otherwise. */
+int dsplus_hid_set_output(dsplus_ugen_t *dev, uint8_t r, uint8_t g, uint8_t b,
+                          uint8_t player_mask,
+                          const dsplus_trigger_cfg_t *l2,
+                          const dsplus_trigger_cfg_t *r2);
+
+/* Lightbar/player-only convenience wrapper: same report, no trigger blocks. */
 int dsplus_hid_set_leds(dsplus_ugen_t *dev, uint8_t r, uint8_t g, uint8_t b,
                         uint8_t player_mask);
 

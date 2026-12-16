@@ -7,9 +7,10 @@
  * back to that slot's default, so a hand-edited file can never leave the
  * transform in an undefined state.
  *
- * These are user data files on the console's data partition. Nothing here
- * touches controller NVS: there is no unlock opcode and no calibration write
- * anywhere in this project.
+ * These are user data files on the console's data partition. Nothing in this
+ * file touches controller NVS: the only calibration/unlock code in the project
+ * is the gated Phase 3B path in src/ds5_hid.c, reachable solely from
+ * POST /api/calibrate with a permanent-write confirmation.
  */
 
 #ifndef DSPLUS_PROFILE_H
@@ -36,6 +37,17 @@ typedef enum {
     DSPLUS_CURVE_DIGITAL,
     DSPLUS_CURVE_COUNT
 } dsplus_curve_t;
+
+/* Adaptive trigger hardware modes, matching the names the config files and the
+ * web UI use. These are the modes the controller plays by itself, so they are
+ * independent of the software deadzone/hair-trigger tuning above. */
+typedef enum {
+    DSPLUS_TRIG_OFF = 0,
+    DSPLUS_TRIG_HAIR_WALL,
+    DSPLUS_TRIG_CLICK_STOP,
+    DSPLUS_TRIG_RIGID,
+    DSPLUS_TRIG_MODE_COUNT
+} dsplus_trig_mode_t;
 
 /* Remappable sources. The first fourteen exist in the pad button word; the
  * four Edge inputs have no bit of their own and default to NONE, but can be
@@ -75,10 +87,14 @@ typedef struct {
     int            curve_adj;      /* -5..+5, + snappier, - smoother      */
 } dsplus_stick_cfg_t;
 
-/* Per-trigger tuning. */
+/* Per-trigger tuning: the software envelope (deadzone + hair trigger) and the
+ * controller-side adaptive trigger mode sent in output report 0x02. */
 typedef struct {
     int deadzone_pct;              /* 0..50                               */
     int hair_pct;                  /* 5..100, snap to 255 once reached    */
+    dsplus_trig_mode_t mode;       /* hardware effect, OFF = leave alone  */
+    int start_zone;                /* 0..9: where the effect starts       */
+    int strength;                  /* 1..8: effect force factor           */
 } dsplus_trigger_cfg_t;
 
 typedef struct {
@@ -126,5 +142,6 @@ int dsplus_profile_active_save(int slot);
 /* Canonical key names, used by the config files and by the loader. */
 const char *dsplus_curve_name(dsplus_curve_t curve);
 const char *dsplus_button_name(dsplus_button_t button);
+const char *dsplus_trig_mode_name(dsplus_trig_mode_t mode);
 
 #endif /* DSPLUS_PROFILE_H */

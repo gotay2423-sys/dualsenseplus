@@ -45,7 +45,7 @@
 
 #define DSPLUS_WEBUI_REQ_MAX   12288
 #define DSPLUS_WEBUI_BODY_MAX  8192
-#define DSPLUS_WEBUI_JSON_MAX  6144
+#define DSPLUS_WEBUI_JSON_MAX  8192
 #define DSPLUS_WEBUI_POLL_MS   200   /* accept() wake-up granularity        */
 
 typedef struct {
@@ -364,10 +364,16 @@ static size_t json_profile(char *out, size_t cap, size_t len, int slot,
                slot ? "," : "", slot, name);
     len = json_stick(out, cap, len, "ls", &p->ls);
     len = json_stick(out, cap, len, "rs", &p->rs);
-    len = jadd(out, cap, len, "\"l2\":{\"dz\":%d,\"hair\":%d},",
-               p->l2.deadzone_pct, p->l2.hair_pct);
-    len = jadd(out, cap, len, "\"r2\":{\"dz\":%d,\"hair\":%d},",
-               p->r2.deadzone_pct, p->r2.hair_pct);
+    len = jadd(out, cap, len,
+               "\"l2\":{\"dz\":%d,\"hair\":%d,\"mode\":\"%s\",\"start\":%d,\"str\":%d},",
+               p->l2.deadzone_pct, p->l2.hair_pct,
+               dsplus_trig_mode_name(p->l2.mode), p->l2.start_zone,
+               p->l2.strength);
+    len = jadd(out, cap, len,
+               "\"r2\":{\"dz\":%d,\"hair\":%d,\"mode\":\"%s\",\"start\":%d,\"str\":%d},",
+               p->r2.deadzone_pct, p->r2.hair_pct,
+               dsplus_trig_mode_name(p->r2.mode), p->r2.start_zone,
+               p->r2.strength);
 
     len = jadd(out, cap, len, "\"led\":{\"r\":%u,\"g\":%u,\"b\":%u},",
                (unsigned)p->led_r, (unsigned)p->led_g, (unsigned)p->led_b);

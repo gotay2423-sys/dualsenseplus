@@ -263,20 +263,26 @@ static void log_profile(const dsplus_transform_t *t)
                p->rs.deadzone_pct, p->rs.outer_pct,
                dsplus_curve_name(p->rs.curve), p->rs.curve_adj,
                p->rs.auto_drift ? "auto" : "fixed");
-    DSPLUS_LOG("  L2 dz %d%% hair %d%%, R2 dz %d%% hair %d%%",
+    DSPLUS_LOG("  L2 dz %d%% hair %d%% trig %s(%d,%d), R2 dz %d%% hair %d%% trig %s(%d,%d)",
                p->l2.deadzone_pct, p->l2.hair_pct,
-               p->r2.deadzone_pct, p->r2.hair_pct);
+               dsplus_trig_mode_name(p->l2.mode), p->l2.start_zone,
+               p->l2.strength,
+               p->r2.deadzone_pct, p->r2.hair_pct,
+               dsplus_trig_mode_name(p->r2.mode), p->r2.start_zone,
+               p->r2.strength);
 }
 
-/* ---- Controller LEDs ----------------------------------------------------
+/* ---- Controller output (LEDs + adaptive triggers) ------------------------
  *
  * The player indicator is a five-LED ring and firmware lights 1-4 in the
- * standard pattern, so slot n shows player n+1. The lightbar colour comes
- * from the active profile. Both are only re-sent when the profile under the
- * controller changes: every call is one Interrupt OUT transfer.
+ * standard pattern, so slot n shows player n+1. The lightbar colour and the
+ * L2/R2 adaptive trigger effect come from the active profile and travel in the
+ * same Output Report 0x02, so a slot switch changes all of them atomically in
+ * one Interrupt OUT transfer. Only re-sent when the profile under the
+ * controller changes, plus once per connect.
  */
 
-static void sync_controller_leds(dsplus_ugen_t *usb, const dsplus_transform_t *t)
+static void sync_controller_output(dsplus_ugen_t *usb, const dsplus_transform_t *t)
 {
     static const uint8_t player_masks[DSPLUS_PROFILE_SLOTS] = {
         0x04,   /* slot 0, outer ring only: player 1 */
@@ -294,8 +300,9 @@ static void sync_controller_leds(dsplus_ugen_t *usb, const dsplus_transform_t *t
     if (slot < 0 || slot >= DSPLUS_PROFILE_SLOTS)
         slot = 0;
 
-    dsplus_hid_set_leds(usb, t->profile.led_r, t->profile.led_g,
-                        t->profile.led_b, player_masks[slot]);
+    dsplus_hid_set_output(usb, t->profile.led_r, t->profile.led_g,
+                          t->profile.led_b, player_masks[slot],
+                          &t->profile.l2, &t->profile.r2);
 }
 
 /* ---- Web UI telemetry ---------------------------------------------------
@@ -631,7 +638,7 @@ int main(void)
 
             if (transform.slot != prev_slot ||
                 memcmp(&before, &transform.profile, sizeof(before)) != 0)
-                sync_controller_leds(&usb, &transform);
+                sync_controller_output(&usb, &transform);
         }
 
         /* One queued hardware calibration step (Phase 3B), executed here so
@@ -669,7 +676,7 @@ int main(void)
 
                     /* The controller forgets its lightbar state across a
                      * reconnect, so the active profile is re-applied here. */
-                    sync_controller_leds(&usb, &transform);
+                    sync_controller_output(&usb, &transform);
 
                     tel.connected = true;
                     tel.vid = usb.vid;
@@ -762,7 +769,7 @@ int main(void)
         if (dsplus_transform_apply(&transform, &input, now, &frame)) {
             log_profile(&transform);
             /* L3 + R3 cycled the slot: light the new profile immediately. */
-            sync_controller_leds(&usb, &transform);
+            sync_controller_output(&usb, &transform);
         }
 
         submit_frame(&frame);
