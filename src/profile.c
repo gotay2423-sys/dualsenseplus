@@ -1,0 +1,598 @@
+/*
+ * DualSensePlus+ - Phase 1A profile storage.
+ *
+ * Four plain key=value files under /data/dualsenseplus/profiles/, one per
+ * slot, plus active_profile holding the last active slot index. The format is
+ * line oriented so the files can be edited over FTP and re-read on the next
+ * connect; anything unparseable falls back to that slot's built-in defaults,
+ * so a bad edit can never leave the engine in an undefined state.
+ *
+ * Plain POSIX I/O is used throughout (no stdio streams): the data partition
+ * is small and this keeps the payload's libc surface to what the rest of the
+ * tree already uses.
+ *
+ * GUARDRAIL: these files are user data on the console's data partition. There
+ * is no controller NVS traffic here: no unlock opcode, no calibration write.
+ */
+
+#include "profile.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <unistd.h>
+
+#define DSPLUS_PROFILE_PATH_MAX 128
+#define DSPLUS_PROFILE_FILE_MAX 4096
+
+/* Largest request body the web UI hands to the key=value parser. Matches the
+ * HTTP side's body buffer so a full form is never truncated. */
+#define DSPLUS_PROFILE_BODY_MAX 8192
+
+static const char *const k_curve_names[DSPLUS_CURVE_COUNT] = {
+    "LINEAR", "QUICK", "PRECISE", "STEADY", "DYNAMIC", "DIGITAL"
+};
+
+static const char *const k_button_names[DSPLUS_BTN_COUNT] = {
+    "CROSS", "CIRCLE", "SQUARE", "TRIANGLE",
+    "L1", "R1", "L2", "R2",
+    "L3", "R3", "CREATE", "OPTIONS",
+    "PS", "TOUCH",
+    "EDGE_LB", "EDGE_RB", "EDGE_FN_L", "EDGE_FN_R"
+};
+
+const char *dsplus_curve_name(dsplus_curve_t curve)
+{
+    if ((int)curve < 0 || (int)curve >= DSPLUS_CURVE_COUNT)
+        return k_curve_names[DSPLUS_CURVE_LINEAR];
+    return k_curve_names[curve];
+}
+
+const char *dsplus_button_name(dsplus_button_t button)
+{
+    if ((int)button < 0 || (int)button >= DSPLUS_BTN_COUNT)
+        return k_button_names[DSPLUS_BTN_CROSS];
+    return k_button_names[button];
+}
+
+/* ---- Small text helpers ------------------------------------------------- */
+
+static char *trim(char *s)
+{
+    while (*s == ' ' || *s == '\t' || *s == '\r')
+        s++;
+
+    size_t n = strlen(s);
+    while (n > 0) {
+        char c = s[n - 1];
+        if (c != ' ' && c != '\t' && c != '\r')
+            break;
+        s[--n] = '\0';
+    }
+    return s;
+}
+
+static int ieq(const char *a, const char *b)
+{
+    while (*a && *b) {
+        char ca = (*a >= 'A' && *a <= 'Z') ? (char)(*a - 'A' + 'a') : *a;
+        char cb = (*b >= 'A' && *b <= 'Z') ? (char)(*b - 'A' + 'a') : *b;
+        if (ca != cb)
+            return 0;
+        a++;
+        b++;
+    }
+    return *a == '\0' && *b == '\0';
+}
+
+static int starts_with_ci(const char *s, const char *prefix)
+{
+    while (*prefix) {
+        char cs = (*s >= 'A' && *s <= 'Z') ? (char)(*s - 'A' + 'a') : *s;
+        char cp = (*prefix >= 'A' && *prefix <= 'Z') ? (char)(*prefix - 'A' + 'a')
+                                                      : *prefix;
+        if (cs != cp)
+            return 0;
+        s++;
+        prefix++;
+    }
+    return 1;
+}
+
+static void lower_copy(char *dst, size_t cap, const char *src)
+{
+    size_t i = 0;
+    for (; src[i] && i + 1 < cap; i++) {
+        char c = src[i];
+        dst[i] = (c >= 'A' && c <= 'Z') ? (char)(c - 'A' + 'a') : c;
+    }
+    dst[i] = '\0';
+}
+
+static int clamp_int(int v, int lo, int hi)
+{
+    if (v < lo)
+        return lo;
+    if (v > hi)
+        return hi;
+    return v;
+}
+
+static int parse_int(const char *val, int fallback)
+{
+    char *end = NULL;
+    long v = strtol(val, &end, 10);
+    if (end == val)
+        return fallback;
+    return (int)v;
+}
+
+static bool parse_bool(const char *val, bool fallback)
+{
+    if (ieq(val, "1") || ieq(val, "true") || ieq(val, "yes") || ieq(val, "on"))
+        return true;
+    if (ieq(val, "0") || ieq(val, "false") || ieq(val, "no") || ieq(val, "off"))
+        return false;
+    return fallback;
+}
+
+static int curve_from_name(const char *val, dsplus_curve_t *out)
+{
+    for (int i = 0; i < DSPLUS_CURVE_COUNT; i++) {
+        if (ieq(val, k_curve_names[i])) {
+            *out = (dsplus_curve_t)i;
+            return 0;
+        }
+    }
+    return -1;
+}
+
+/* Returns the button index, or -1 when the name is unknown. */
+static int button_from_name(const char *val)
+{
+    for (int i = 0; i < DSPLUS_BTN_COUNT; i++) {
+        if (ieq(val, k_button_names[i]))
+            return i;
+    }
+    return -1;
+}
+
+static void buf_add(char *buf, size_t cap, size_t *len, const char *fmt, ...)
+{
+    if (*len >= cap - 1)
+        return;
+
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(buf + *len, cap - *len, fmt, ap);
+    va_end(ap);
+
+    if (n <= 0)
+        return;
+
+    *len += (size_t)n;
+    if (*len >= cap)
+        *len = cap - 1;
+}
+
+static void slot_path(int slot, char *out, size_t cap)
+{
+    snprintf(out, cap, "%s/profile_%d.cfg", DSPLUS_PROFILE_DIR, slot);
+}
+
+/* ---- Defaults ----------------------------------------------------------- */
+
+static void stick_defaults(dsplus_stick_cfg_t *s, int deadzone,
+                           dsplus_curve_t curve, bool auto_drift)
+{
+    memset(s, 0, sizeof(*s));
+    s->deadzone_pct = deadzone;
+    s->outer_pct = 0;
+    s->center_x = 0;
+    s->center_y = 0;
+    s->auto_drift = auto_drift;
+    s->curve = curve;
+    s->curve_adj = 0;
+}
+
+static void trigger_defaults(dsplus_trigger_cfg_t *t, int deadzone, int hair)
+{
+    t->deadzone_pct = deadzone;
+    t->hair_pct = hair;
+}
+
+static void remap_identity(int8_t *remap)
+{
+    for (int i = 0; i < DSPLUS_BTN_COUNT; i++)
+        remap[i] = (i < DSPLUS_BTN_STANDARD_COUNT) ? (int8_t)i : -1;
+}
+
+void dsplus_profile_defaults(int slot, dsplus_profile_t *out)
+{
+    if (!out)
+        return;
+
+    memset(out, 0, sizeof(*out));
+    remap_identity(out->remap);
+
+    switch (slot) {
+    case 1:
+        snprintf(out->name, sizeof(out->name), "FPS Crisp");
+        stick_defaults(&out->ls, 6, DSPLUS_CURVE_LINEAR, false);
+        stick_defaults(&out->rs, 5, DSPLUS_CURVE_QUICK, false);
+        trigger_defaults(&out->l2, 0, 20);
+        trigger_defaults(&out->r2, 0, 20);
+        break;
+
+    case 2:
+        snprintf(out->name, sizeof(out->name), "Anti-Drift");
+        stick_defaults(&out->ls, 14, DSPLUS_CURVE_PRECISE, true);
+        stick_defaults(&out->rs, 14, DSPLUS_CURVE_PRECISE, true);
+        trigger_defaults(&out->l2, 0, 100);
+        trigger_defaults(&out->r2, 0, 100);
+        break;
+
+    case 3:
+        snprintf(out->name, sizeof(out->name), "Remap Test");
+        stick_defaults(&out->ls, 5, DSPLUS_CURVE_LINEAR, false);
+        stick_defaults(&out->rs, 5, DSPLUS_CURVE_LINEAR, false);
+        trigger_defaults(&out->l2, 0, 100);
+        trigger_defaults(&out->r2, 0, 100);
+        out->remap[DSPLUS_BTN_CROSS] = (int8_t)DSPLUS_BTN_CIRCLE;
+        out->remap[DSPLUS_BTN_CIRCLE] = (int8_t)DSPLUS_BTN_CROSS;
+        break;
+
+    case 0:
+    default:
+        snprintf(out->name, sizeof(out->name), "Default");
+        stick_defaults(&out->ls, 5, DSPLUS_CURVE_LINEAR, false);
+        stick_defaults(&out->rs, 5, DSPLUS_CURVE_LINEAR, false);
+        trigger_defaults(&out->l2, 0, 100);
+        trigger_defaults(&out->r2, 0, 100);
+        break;
+    }
+}
+
+/* ---- Serialisation ------------------------------------------------------ */
+
+static int write_all(int fd, const char *buf, size_t len)
+{
+    size_t off = 0;
+
+    while (off < len) {
+        ssize_t n = write(fd, buf + off, len - off);
+        if (n < 0) {
+            if (errno == EINTR)
+                continue;
+            return -1;
+        }
+        if (n == 0)
+            return -1;
+        off += (size_t)n;
+    }
+    return 0;
+}
+
+static void save_stick(char *buf, size_t cap, size_t *len, const char *prefix,
+                       const dsplus_stick_cfg_t *s)
+{
+    buf_add(buf, cap, len, "%s_deadzone=%d\n", prefix, s->deadzone_pct);
+    buf_add(buf, cap, len, "%s_outer=%d\n", prefix, s->outer_pct);
+    buf_add(buf, cap, len, "%s_center_x=%d\n", prefix, s->center_x);
+    buf_add(buf, cap, len, "%s_center_y=%d\n", prefix, s->center_y);
+    buf_add(buf, cap, len, "%s_auto_drift=%d\n", prefix, s->auto_drift ? 1 : 0);
+    buf_add(buf, cap, len, "%s_curve=%s\n", prefix,
+            dsplus_curve_name(s->curve));
+    buf_add(buf, cap, len, "%s_curve_adj=%d\n", prefix, s->curve_adj);
+}
+
+int dsplus_profile_save(int slot, const dsplus_profile_t *p)
+{
+    if (!p || slot < 0 || slot >= DSPLUS_PROFILE_SLOTS)
+        return -1;
+
+    char path[DSPLUS_PROFILE_PATH_MAX];
+    char buf[DSPLUS_PROFILE_FILE_MAX];
+    size_t len = 0;
+
+    slot_path(slot, path, sizeof(path));
+    buf[0] = '\0';
+
+    buf_add(buf, sizeof(buf), &len, "# DualSensePlus+ profile %d\n", slot);
+    buf_add(buf, sizeof(buf), &len, "# key=value; edits are re-read on connect\n");
+    buf_add(buf, sizeof(buf), &len, "name=%s\n\n", p->name);
+
+    save_stick(buf, sizeof(buf), &len, "ls", &p->ls);
+    save_stick(buf, sizeof(buf), &len, "rs", &p->rs);
+
+    buf_add(buf, sizeof(buf), &len, "l2_deadzone=%d\n", p->l2.deadzone_pct);
+    buf_add(buf, sizeof(buf), &len, "l2_hair=%d\n", p->l2.hair_pct);
+    buf_add(buf, sizeof(buf), &len, "r2_deadzone=%d\n", p->r2.deadzone_pct);
+    buf_add(buf, sizeof(buf), &len, "r2_hair=%d\n\n", p->r2.hair_pct);
+
+    for (int i = 0; i < DSPLUS_BTN_COUNT; i++) {
+        char key[DSPLUS_PROFILE_NAME_MAX];
+        int dst = p->remap[i];
+
+        lower_copy(key, sizeof(key), k_button_names[i]);
+        buf_add(buf, sizeof(buf), &len, "remap_%s=%s\n", key,
+                (dst >= 0 && dst < DSPLUS_BTN_STANDARD_COUNT)
+                    ? k_button_names[dst]
+                    : "none");
+    }
+
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+    if (fd < 0) {
+        DSPLUS_LOG("profiles: cannot write %s errno=%d", path, errno);
+        return -1;
+    }
+
+    int rc = write_all(fd, buf, len);
+    close(fd);
+
+    if (rc != 0)
+        DSPLUS_LOG("profiles: write %s failed errno=%d", path, errno);
+
+    return rc;
+}
+
+/* ---- Parsing ------------------------------------------------------------ */
+
+static void apply_stick(dsplus_stick_cfg_t *s, const char *key,
+                        const char *val)
+{
+    if (ieq(key, "deadzone"))
+        s->deadzone_pct = clamp_int(parse_int(val, s->deadzone_pct), 0, 40);
+    else if (ieq(key, "outer"))
+        s->outer_pct = clamp_int(parse_int(val, s->outer_pct), 0, 20);
+    else if (ieq(key, "center_x"))
+        s->center_x = clamp_int(parse_int(val, s->center_x), -20, 20);
+    else if (ieq(key, "center_y"))
+        s->center_y = clamp_int(parse_int(val, s->center_y), -20, 20);
+    else if (ieq(key, "auto_drift"))
+        s->auto_drift = parse_bool(val, s->auto_drift);
+    else if (ieq(key, "curve")) {
+        dsplus_curve_t c;
+        if (curve_from_name(val, &c) == 0)
+            s->curve = c;
+    } else if (ieq(key, "curve_adj"))
+        s->curve_adj = clamp_int(parse_int(val, s->curve_adj), -5, 5);
+}
+
+static void apply_remap(dsplus_profile_t *p, const char *key, const char *val)
+{
+    for (int i = 0; i < DSPLUS_BTN_COUNT; i++) {
+        if (!ieq(key, k_button_names[i]))
+            continue;
+
+        if (ieq(val, "none") || ieq(val, "")) {
+            p->remap[i] = -1;
+            return;
+        }
+
+        int dst = button_from_name(val);
+        if (dst >= 0 && dst < DSPLUS_BTN_STANDARD_COUNT)
+            p->remap[i] = (int8_t)dst;
+        return;
+    }
+}
+
+static void apply_kv(dsplus_profile_t *p, const char *key, const char *val)
+{
+    if (ieq(key, "name")) {
+        if (*val)
+            snprintf(p->name, sizeof(p->name), "%s", val);
+        return;
+    }
+
+    if (starts_with_ci(key, "ls_")) {
+        apply_stick(&p->ls, key + 3, val);
+        return;
+    }
+    if (starts_with_ci(key, "rs_")) {
+        apply_stick(&p->rs, key + 3, val);
+        return;
+    }
+
+    if (ieq(key, "l2_deadzone")) {
+        p->l2.deadzone_pct = clamp_int(parse_int(val, p->l2.deadzone_pct), 0, 50);
+        return;
+    }
+    if (ieq(key, "l2_hair")) {
+        p->l2.hair_pct = clamp_int(parse_int(val, p->l2.hair_pct), 5, 100);
+        return;
+    }
+    if (ieq(key, "r2_deadzone")) {
+        p->r2.deadzone_pct = clamp_int(parse_int(val, p->r2.deadzone_pct), 0, 50);
+        return;
+    }
+    if (ieq(key, "r2_hair")) {
+        p->r2.hair_pct = clamp_int(parse_int(val, p->r2.hair_pct), 5, 100);
+        return;
+    }
+
+    if (starts_with_ci(key, "remap_"))
+        apply_remap(p, key + 6, val);
+}
+
+static void apply_line(dsplus_profile_t *p, char *line)
+{
+    char *s = trim(line);
+    if (*s == '\0' || *s == '#')
+        return;
+
+    char *eq = strchr(s, '=');
+    if (!eq)
+        return;
+
+    *eq = '\0';
+    apply_kv(p, trim(s), trim(eq + 1));
+}
+
+int dsplus_profile_load(int slot, dsplus_profile_t *out)
+{
+    if (!out)
+        return -1;
+
+    /* Defaults first: every field keeps a valid value even if the file is
+     * missing, short, or full of unknown keys. */
+    dsplus_profile_defaults(slot, out);
+    if (slot < 0 || slot >= DSPLUS_PROFILE_SLOTS)
+        return -1;
+
+    char path[DSPLUS_PROFILE_PATH_MAX];
+    slot_path(slot, path, sizeof(path));
+
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) {
+        DSPLUS_LOG("profiles: %s missing, using slot defaults", path);
+        return -1;
+    }
+
+    static char buf[DSPLUS_PROFILE_FILE_MAX];
+    ssize_t got = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+
+    if (got <= 0) {
+        DSPLUS_LOG("profiles: %s empty or unreadable errno=%d", path, errno);
+        return -1;
+    }
+
+    buf[got] = '\0';
+
+    char *line = buf;
+    while (*line) {
+        char *eol = strchr(line, '\n');
+        if (eol)
+            *eol = '\0';
+
+        apply_line(out, line);
+
+        if (!eol)
+            break;
+        line = eol + 1;
+    }
+
+    return 0;
+}
+
+/* Applies request text on top of an existing profile. The text is copied into
+ * a scratch buffer first because apply_line() trims in place. A body larger
+ * than the scratch buffer is truncated, never trusted further. */
+int dsplus_profile_apply_text(dsplus_profile_t *p, const char *text, size_t len)
+{
+    if (!p || !text || len == 0)
+        return -1;
+
+    char scratch[DSPLUS_PROFILE_BODY_MAX];
+    size_t cap = sizeof(scratch) - 1;
+
+    if (len > cap)
+        len = cap;
+
+    memcpy(scratch, text, len);
+    scratch[len] = '\0';
+
+    int applied = 0;
+    char *line = scratch;
+
+    while (*line) {
+        char *eol = strchr(line, '\n');
+        if (eol)
+            *eol = '\0';
+
+        char *s = trim(line);
+        if (*s != '\0' && *s != '#')
+            applied++;
+
+        apply_line(p, line);
+
+        if (!eol)
+            break;
+        line = eol + 1;
+    }
+
+    return applied > 0 ? 0 : -1;
+}
+
+int dsplus_profile_active_load(void)
+{
+    char buf[32];
+
+    int fd = open(DSPLUS_ACTIVE_PATH, O_RDONLY);
+    if (fd < 0)
+        return 0;
+
+    ssize_t n = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+
+    if (n <= 0)
+        return 0;
+
+    buf[n] = '\0';
+
+    long v = strtol(buf, NULL, 10);
+    if (v < 0 || v >= DSPLUS_PROFILE_SLOTS)
+        return 0;
+
+    return (int)v;
+}
+
+int dsplus_profile_active_save(int slot)
+{
+    if (slot < 0 || slot >= DSPLUS_PROFILE_SLOTS)
+        return -1;
+
+    char buf[32];
+    int len = snprintf(buf, sizeof(buf), "%d\n", slot);
+    if (len <= 0)
+        return -1;
+
+    int fd = open(DSPLUS_ACTIVE_PATH, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+    if (fd < 0) {
+        DSPLUS_LOG("profiles: cannot write %s errno=%d", DSPLUS_ACTIVE_PATH,
+                   errno);
+        return -1;
+    }
+
+    int rc = write_all(fd, buf, (size_t)len);
+    close(fd);
+    return rc;
+}
+
+int dsplus_profile_ensure(void)
+{
+    if (mkdir(DSPLUS_PROFILE_DIR, 0777) != 0 && errno != EEXIST) {
+        DSPLUS_LOG("profiles: mkdir %s failed errno=%d", DSPLUS_PROFILE_DIR,
+                   errno);
+        return -1;
+    }
+
+    for (int slot = 0; slot < DSPLUS_PROFILE_SLOTS; slot++) {
+        char path[DSPLUS_PROFILE_PATH_MAX];
+        slot_path(slot, path, sizeof(path));
+
+        if (access(path, F_OK) == 0)
+            continue;
+
+        dsplus_profile_t p;
+        dsplus_profile_defaults(slot, &p);
+
+        if (dsplus_profile_save(slot, &p) != 0)
+            return -1;
+
+        DSPLUS_LOG("profiles: created %s (%s)", path, p.name);
+    }
+
+    if (access(DSPLUS_ACTIVE_PATH, F_OK) != 0) {
+        dsplus_profile_active_save(0);
+        DSPLUS_LOG("profiles: %s initialised to slot 0", DSPLUS_ACTIVE_PATH);
+    }
+
+    return 0;
+}

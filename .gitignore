@@ -1,0 +1,7 @@
+
+out/
+_refs/
+*.o
+*.elf
+*.log
+klog.txt

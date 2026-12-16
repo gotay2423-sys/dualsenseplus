@@ -1,0 +1,61 @@
+/*
+ * DualSensePlus+ - USB access through FreeBSD ugen nodes.
+ *
+ * On this firmware there is no /dev/uhid. The PS5's internal USB stack is
+ * FreeBSD's, so ugen exposes each attached device as /dev/usb/<bus>.<addr>
+ * with per-endpoint nodes /dev/usb/<bus>.<addr>.<ep>. Layout verified against
+ * AnyController (src/transport/usb.c) and FGG-XSense.
+ */
+
+#ifndef DSPLUS_USB_UGEN_H
+#define DSPLUS_USB_UGEN_H
+
+#include <stdbool.h>
+#include <stdint.h>
+
+/* ugen names each endpoint node by the 4-bit endpoint number with the
+ * direction bit stripped (bEndpointAddress & 0x0F), so the DualSense HID
+ * Interrupt IN 0x84 is /dev/usb/B.A.4 opened O_RDONLY and the Interrupt OUT
+ * 0x03 is /dev/usb/B.A.3 opened O_WRONLY. ugen still refuses a direction the
+ * endpoint does not carry, so both opens are checked. */
+
+typedef struct {
+    char     name[16];   /* "<bus>.<addr>" suffix of the ugen node      */
+    int      ctl_fd;     /* /dev/usb/<name>.0, used for control xfers   */
+    int      in_fd;      /* HID Interrupt IN node, opened O_RDONLY      */
+    int      out_fd;     /* HID Interrupt OUT node, O_WRONLY, or -1     */
+    int      in_ep;      /* bEndpointNumber of the Interrupt IN         */
+    int      out_ep;     /* bEndpointNumber of the Interrupt OUT, or -1 */
+    int      iface;      /* bInterfaceNumber of the HID interface       */
+    uint16_t vid;
+    uint16_t pid;
+    bool     open;
+} dsplus_ugen_t;
+
+/* Scan /dev for ugen nodes and claim the first Sony DualSense found.
+ * Returns 0 on success, -1 when no DualSense is attached. Never leaves a
+ * half-open device behind. */
+int dsplus_ugen_open(dsplus_ugen_t *dev);
+
+/* Release the claim and close every descriptor we own. Safe on a closed or
+ * zeroed struct. */
+void dsplus_ugen_close(dsplus_ugen_t *dev);
+
+/* Non-blocking read of one input report.
+ *   >0  bytes read (a complete report, zero padded by the kernel to the
+ *       descriptor's report length)
+ *    0  nothing pending right now
+ *   -1  the device is gone (errno tells the caller whether to retry) */
+int dsplus_ugen_read(dsplus_ugen_t *dev, uint8_t *buf, int len);
+
+/* USB HID class GET_REPORT on the claimed interface. len is the descriptor's
+ * exact report length; the caller's buffer is zero padded/truncated to it. */
+int dsplus_ugen_get_feature(dsplus_ugen_t *dev, uint8_t report_id,
+                            uint8_t *buf, int len);
+
+/* USB HID class SET_REPORT. Only ever used by the narrow NVS lock-status
+ * query in ds5_hid.c; nothing else in this project writes to the controller. */
+int dsplus_ugen_set_feature(dsplus_ugen_t *dev, uint8_t report_id,
+                            const uint8_t *buf, int len);
+
+#endif /* DSPLUS_USB_UGEN_H */

@@ -1,0 +1,790 @@
+/*
+ * DualSensePlus+ - Phase 1B local web UI server.
+ *
+ * One thread, one listening socket on 0.0.0.0:8899, four endpoints. The
+ * document itself is a single compiled-in string (include/webui_html.h), so
+ * there is no web root to install and no external asset to fetch.
+ *
+ * Design constraints that shaped this file:
+ *
+ *   - The USB read -> transform -> /dev/hid loop must never wait on a socket.
+ *     It only ever calls dsplus_webui_publish()/dsplus_webui_sync(), which
+ *     take a mutex and memcpy a small snapshot: no I/O, no allocation, no
+ *     lock held across a syscall.
+ *   - A stalled browser cannot wedge the server: every accepted socket gets
+ *     two-second send/recv timeouts, and only this thread ever touches it.
+ *   - Requests are parsed minimally and bodies are handed to profile.c's own
+ *     key=value parser, so there is exactly one config format in the project.
+ *
+ * GUARDRAIL: everything reachable from HTTP is /data/dualsenseplus user data
+ * plus the in-memory profile. No controller transaction exists here, so the
+ * web surface can never reach NVS: no unlock opcode, no calibration write.
+ */
+
+#include "webui.h"
+
+#include <errno.h>
+#include <netinet/in.h>
+#include <poll.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <sys/types.h>
+#include <unistd.h>
+
+#include "transform.h"
+#include "webui_html.h"
+
+#define DSPLUS_WEBUI_REQ_MAX   12288
+#define DSPLUS_WEBUI_BODY_MAX  8192
+#define DSPLUS_WEBUI_JSON_MAX  6144
+#define DSPLUS_WEBUI_POLL_MS   200   /* accept() wake-up granularity        */
+
+typedef struct {
+    pthread_mutex_t    lock;
+
+    dsplus_telemetry_t tel;
+    dsplus_profile_t   profiles[DSPLUS_PROFILE_SLOTS];
+    int                active_slot;
+
+    /* Queued by the HTTP thread, applied by the input loop. -1 means none. */
+    int                pending_select;
+    int                pending_apply;
+} dsplus_webui_state_t;
+
+static dsplus_webui_state_t g_state;
+static pthread_t            g_thread;
+static volatile int         g_stop;
+static volatile int         g_listen_fd = -1;
+static bool                 g_started;
+
+/* Single server thread, so the request/response scratch stays static instead
+ * of eating thread stack. Nothing else in the process touches these. */
+static char g_req[DSPLUS_WEBUI_REQ_MAX];
+static char g_body[DSPLUS_WEBUI_BODY_MAX];
+static char g_json[DSPLUS_WEBUI_JSON_MAX];
+
+/* ---- Small text helpers ------------------------------------------------- */
+
+static size_t jadd(char *buf, size_t cap, size_t len, const char *fmt, ...)
+{
+    if (len >= cap - 1)
+        return len;
+
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(buf + len, cap - len, fmt, ap);
+    va_end(ap);
+
+    if (n <= 0)
+        return len;
+
+    len += (size_t)n;
+    if (len >= cap)
+        len = cap - 1;
+
+    return len;
+}
+
+/* JSON string escaping for the profile name, which is free text typed in a
+ * browser. Control characters become spaces so one field can never break the
+ * document. */
+static void json_escape(char *dst, size_t cap, const char *src)
+{
+    size_t o = 0;
+
+    if (cap == 0)
+        return;
+
+    for (size_t i = 0; src[i] && o + 1 < cap; i++) {
+        unsigned char c = (unsigned char)src[i];
+
+        if (c == '"' || c == '\\') {
+            if (o + 3 >= cap)
+                break;
+            dst[o++] = '\\';
+            dst[o++] = (char)c;
+        } else if (c < 0x20 || c == 0x7F) {
+            dst[o++] = ' ';
+        } else {
+            dst[o++] = (char)c;
+        }
+    }
+
+    dst[o] = '\0';
+}
+
+/* ---- HTTP plumbing ------------------------------------------------------ */
+
+static void send_all(int fd, const char *buf, size_t len)
+{
+    size_t off = 0;
+
+    while (off < len) {
+        ssize_t n = send(fd, buf + off, len - off, 0);
+        if (n < 0) {
+            if (errno == EINTR)
+                continue;
+            return;
+        }
+        if (n == 0)
+            return;
+        off += (size_t)n;
+    }
+}
+
+static void respond(int fd, int code, const char *status, const char *ctype,
+                    const char *body, size_t blen)
+{
+    char hdr[320];
+    int n = snprintf(hdr, sizeof(hdr),
+                     "HTTP/1.1 %d %s\r\n"
+                     "Content-Type: %s\r\n"
+                     "Content-Length: %u\r\n"
+                     "Cache-Control: no-store\r\n"
+                     "Connection: close\r\n"
+                     "\r\n",
+                     code, status, ctype, (unsigned)blen);
+
+    if (n > 0)
+        send_all(fd, hdr, (size_t)n);
+    if (body && blen)
+        send_all(fd, body, blen);
+}
+
+static void respond_json(int fd, int code, const char *status, const char *body)
+{
+    respond(fd, code, status, "application/json", body,
+            body ? strlen(body) : 0);
+}
+
+static void respond_text(int fd, int code, const char *status, const char *text)
+{
+    respond(fd, code, status, "text/plain; charset=utf-8", text,
+            text ? strlen(text) : 0);
+}
+
+/* ---- Request parsing ---------------------------------------------------- */
+
+static int header_int(const char *req, int header_end, const char *name)
+{
+    size_t nlen = strlen(name);
+    const char *p = strstr(req, "\r\n");
+
+    while (p && (int)(p - req) < header_end) {
+        p += 2;
+        if ((int)(p - req) >= header_end)
+            break;
+        if (strncasecmp(p, name, nlen) == 0)
+            return (int)strtol(p + nlen, NULL, 10);
+    }
+
+    return 0;
+}
+
+/* key=value lookup over a request body, used for the one-field endpoints.
+ * Values are trimmed of CR/LF/space so a browser's line endings never matter. */
+static int body_value(const char *body, int blen, const char *key,
+                      char *out, size_t cap)
+{
+    size_t klen = strlen(key);
+    const char *p = body;
+    const char *end = body + blen;
+
+    while (p < end) {
+        const char *eol = memchr(p, '\n', (size_t)(end - p));
+        const char *stop = eol ? eol : end;
+
+        if ((size_t)(stop - p) > klen && strncasecmp(p, key, klen) == 0 &&
+            p[klen] == '=') {
+            const char *v = p + klen + 1;
+            size_t vlen = (size_t)(stop - v);
+
+            while (vlen > 0 && (v[vlen - 1] == '\r' || v[vlen - 1] == ' '))
+                vlen--;
+            while (vlen > 0 && (*v == ' ' || *v == '\t')) {
+                v++;
+                vlen--;
+            }
+
+            if (vlen >= cap)
+                vlen = cap - 1;
+            memcpy(out, v, vlen);
+            out[vlen] = '\0';
+            return 0;
+        }
+
+        if (!eol)
+            break;
+        p = eol + 1;
+    }
+
+    return -1;
+}
+
+static int body_slot(const char *body, int blen, int *slot)
+{
+    char val[16];
+
+    if (body_value(body, blen, "slot", val, sizeof(val)) != 0)
+        return -1;
+
+    long v = strtol(val, NULL, 10);
+    if (v < 0 || v >= DSPLUS_PROFILE_SLOTS)
+        return -1;
+
+    *slot = (int)v;
+    return 0;
+}
+
+/* ---- State document ----------------------------------------------------- */
+
+static size_t json_stick(char *out, size_t cap, size_t len, const char *key,
+                         const dsplus_stick_cfg_t *s)
+{
+    return jadd(out, cap, len,
+                "\"%s\":{\"dz\":%d,\"outer\":%d,\"cx\":%d,\"cy\":%d,"
+                "\"auto\":%s,\"curve\":\"%s\",\"adj\":%d},",
+                key, s->deadzone_pct, s->outer_pct, s->center_x, s->center_y,
+                s->auto_drift ? "true" : "false",
+                dsplus_curve_name(s->curve), s->curve_adj);
+}
+
+static size_t json_profile(char *out, size_t cap, size_t len, int slot,
+                           const dsplus_profile_t *p)
+{
+    char name[DSPLUS_PROFILE_NAME_MAX * 2 + 4];
+
+    json_escape(name, sizeof(name), p->name);
+
+    len = jadd(out, cap, len, "%s{\"slot\":%d,\"name\":\"%s\",",
+               slot ? "," : "", slot, name);
+    len = json_stick(out, cap, len, "ls", &p->ls);
+    len = json_stick(out, cap, len, "rs", &p->rs);
+    len = jadd(out, cap, len, "\"l2\":{\"dz\":%d,\"hair\":%d},",
+               p->l2.deadzone_pct, p->l2.hair_pct);
+    len = jadd(out, cap, len, "\"r2\":{\"dz\":%d,\"hair\":%d},",
+               p->r2.deadzone_pct, p->r2.hair_pct);
+
+    len = jadd(out, cap, len, "\"remap\":[");
+    for (int i = 0; i < DSPLUS_BTN_COUNT; i++)
+        len = jadd(out, cap, len, "%d%s", (int)p->remap[i],
+                   (i + 1 < DSPLUS_BTN_COUNT) ? "," : "");
+    len = jadd(out, cap, len, "]}");
+
+    return len;
+}
+
+/* One poll from the UI renders everything, so telemetry and all four slots
+ * travel together. The snapshot is copied out under the lock and formatted
+ * after it is released. */
+static size_t build_state_json(char *out, size_t cap)
+{
+    dsplus_telemetry_t tel;
+    dsplus_profile_t   prof[DSPLUS_PROFILE_SLOTS];
+    int active;
+
+    pthread_mutex_lock(&g_state.lock);
+    tel = g_state.tel;
+    memcpy(prof, g_state.profiles, sizeof(prof));
+    active = g_state.active_slot;
+    pthread_mutex_unlock(&g_state.lock);
+
+    size_t len = 0;
+
+    len = jadd(out, cap, len,
+               "{\"connected\":%s,\"vid\":%u,\"pid\":%u,"
+               "\"model\":\"%s\",\"firmware\":\"%s\",\"active\":%d,"
+               "\"frames\":%llu,",
+               tel.connected ? "true" : "false",
+               (unsigned)tel.vid, (unsigned)tel.pid,
+               tel.model, tel.firmware, active,
+               (unsigned long long)tel.frames);
+
+    len = jadd(out, cap, len,
+               "\"drift\":{\"ready\":%s,\"lx\":%d,\"ly\":%d,\"rx\":%d,\"ry\":%d},",
+               tel.drift_ready ? "true" : "false",
+               tel.drift_lx, tel.drift_ly, tel.drift_rx, tel.drift_ry);
+
+    len = jadd(out, cap, len,
+               "\"raw\":{\"lx\":%u,\"ly\":%u,\"rx\":%u,\"ry\":%u,"
+               "\"l2\":%u,\"r2\":%u,\"buttons\":%u},",
+               (unsigned)tel.raw_lx, (unsigned)tel.raw_ly,
+               (unsigned)tel.raw_rx, (unsigned)tel.raw_ry,
+               (unsigned)tel.raw_l2, (unsigned)tel.raw_r2,
+               (unsigned)tel.raw_buttons);
+
+    len = jadd(out, cap, len,
+               "\"out\":{\"lx\":%u,\"ly\":%u,\"rx\":%u,\"ry\":%u,"
+               "\"l2\":%u,\"r2\":%u,\"buttons\":%u},",
+               (unsigned)tel.out_lx, (unsigned)tel.out_ly,
+               (unsigned)tel.out_rx, (unsigned)tel.out_ry,
+               (unsigned)tel.out_l2, (unsigned)tel.out_r2,
+               (unsigned)tel.out_buttons);
+
+    len = jadd(out, cap, len,
+               "\"edge\":{\"lb\":%s,\"rb\":%s,\"fnl\":%s,\"fnr\":%s},",
+               tel.edge_lb ? "true" : "false",
+               tel.edge_rb ? "true" : "false",
+               tel.edge_fn_l ? "true" : "false",
+               tel.edge_fn_r ? "true" : "false");
+
+    len = jadd(out, cap, len, "\"profiles\":[");
+    for (int slot = 0; slot < DSPLUS_PROFILE_SLOTS; slot++)
+        len = json_profile(out, cap, len, slot, &prof[slot]);
+    len = jadd(out, cap, len, "]}");
+
+    return len;
+}
+
+/* ---- Endpoint handlers -------------------------------------------------- */
+
+static const char k_ok_true[] = "{\"ok\":true}";
+
+static void handle_state(int fd)
+{
+    size_t len = build_state_json(g_json, sizeof(g_json));
+    respond(fd, 200, "OK", "application/json", g_json, len);
+}
+
+static void handle_select(int fd, int blen)
+{
+    int slot;
+
+    if (body_slot(g_body, blen, &slot) != 0) {
+        respond_text(fd, 400, "Bad Request", "slot must be 0..3\n");
+        return;
+    }
+
+    /* Persist first: if /data refuses the write the switch still happens in
+     * memory and the UI reports success on the live state, which is what the
+     * user sees; the file is only the carry-over between launches. */
+    dsplus_profile_active_save(slot);
+
+    pthread_mutex_lock(&g_state.lock);
+    g_state.pending_select = slot;
+    g_state.active_slot = slot;
+    pthread_mutex_unlock(&g_state.lock);
+
+    respond_json(fd, 200, "OK", k_ok_true);
+}
+
+static void handle_save(int fd, int blen)
+{
+    int slot;
+
+    if (body_slot(g_body, blen, &slot) != 0) {
+        respond_text(fd, 400, "Bad Request", "slot must be 0..3\n");
+        return;
+    }
+
+    dsplus_profile_t p;
+
+    pthread_mutex_lock(&g_state.lock);
+    p = g_state.profiles[slot];
+    pthread_mutex_unlock(&g_state.lock);
+
+    if (dsplus_profile_apply_text(&p, g_body, (size_t)blen) != 0) {
+        respond_text(fd, 400, "Bad Request", "empty body\n");
+        return;
+    }
+
+    if (dsplus_profile_save(slot, &p) != 0) {
+        respond_text(fd, 500, "Internal Server Error",
+                     "cannot write profile file\n");
+        return;
+    }
+
+    pthread_mutex_lock(&g_state.lock);
+    g_state.profiles[slot] = p;
+    g_state.pending_apply = slot;
+    pthread_mutex_unlock(&g_state.lock);
+
+    DSPLUS_LOG("webui save slot=%d bytes=%d cross->%d circle->%d",
+               slot, blen, (int)p.remap[DSPLUS_BTN_CROSS],
+               (int)p.remap[DSPLUS_BTN_CIRCLE]);
+
+    respond_json(fd, 200, "OK", k_ok_true);
+}
+
+static void handle_reset(int fd, int blen)
+{
+    int slot;
+
+    if (body_slot(g_body, blen, &slot) != 0) {
+        respond_text(fd, 400, "Bad Request", "slot must be 0..3\n");
+        return;
+    }
+
+    dsplus_profile_t p;
+    dsplus_profile_defaults(slot, &p);
+
+    if (dsplus_profile_save(slot, &p) != 0) {
+        respond_text(fd, 500, "Internal Server Error",
+                     "cannot write profile file\n");
+        return;
+    }
+
+    pthread_mutex_lock(&g_state.lock);
+    g_state.profiles[slot] = p;
+    g_state.pending_apply = slot;
+    pthread_mutex_unlock(&g_state.lock);
+
+    DSPLUS_LOG("webui reset slot=%d", slot);
+
+    respond_json(fd, 200, "OK", k_ok_true);
+}
+
+/* ---- One connection ----------------------------------------------------- */
+
+static void set_timeouts(int fd)
+{
+    struct timeval tv;
+
+    tv.tv_sec = DSPLUS_WEBUI_TIMEOUT_SEC;
+    tv.tv_usec = 0;
+
+    /* A browser that accepts the connection and then stops talking (a phone
+     * that went to sleep, a half-open socket) can only ever stall this thread,
+     * and only for two seconds per blocking call. */
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+}
+
+static void handle_client(int fd)
+{
+    int used = 0;
+    int header_end = -1;
+
+    for (;;) {
+        if (used >= DSPLUS_WEBUI_REQ_MAX - 1)
+            break;
+
+        ssize_t n = recv(fd, g_req + used,
+                         (size_t)(DSPLUS_WEBUI_REQ_MAX - 1 - used), 0);
+        if (n < 0) {
+            if (errno == EINTR)
+                continue;
+            return;
+        }
+        if (n == 0)
+            break;
+
+        used += (int)n;
+        g_req[used] = '\0';
+
+        char *he = strstr(g_req, "\r\n\r\n");
+        if (he) {
+            header_end = (int)(he - g_req) + 4;
+            break;
+        }
+    }
+
+    if (header_end < 0) {
+        if (used > 0)
+            respond_text(fd, 400, "Bad Request", "malformed request\n");
+        return;
+    }
+
+    char method[8];
+    char target[192];
+
+    method[0] = '\0';
+    target[0] = '\0';
+
+    if (sscanf(g_req, "%7s %191s", method, target) != 2) {
+        respond_text(fd, 400, "Bad Request", "malformed request line\n");
+        return;
+    }
+
+    char *query = strchr(target, '?');
+    if (query)
+        *query = '\0';
+
+    int need = header_int(g_req, header_end, "content-length:");
+    if (need < 0)
+        need = 0;
+    if (need > DSPLUS_WEBUI_BODY_MAX - 1) {
+        respond_text(fd, 413, "Payload Too Large", "body too large\n");
+        return;
+    }
+
+    int have = used - header_end;
+    if (have < 0)
+        have = 0;
+    if (have > need)
+        have = need;
+
+    if (have > 0)
+        memcpy(g_body, g_req + header_end, (size_t)have);
+
+    /* A POST can arrive as several TCP segments: keep reading until the
+     * whole advertised body is here, never stopping at the first chunk. */
+    while (have < need) {
+        ssize_t n = recv(fd, g_body + have, (size_t)(need - have), 0);
+        if (n < 0) {
+            if (errno == EINTR)
+                continue;
+            break;
+        }
+        if (n == 0)
+            break;
+        have += (int)n;
+    }
+
+    if (have < need) {
+        respond_text(fd, 400, "Bad Request", "incomplete body\n");
+        return;
+    }
+
+    g_body[have] = '\0';
+
+    bool is_get = (strcmp(method, "GET") == 0);
+    bool is_post = (strcmp(method, "POST") == 0);
+
+    if (is_get &&
+        (strcmp(target, "/") == 0 || strcmp(target, "/index.html") == 0)) {
+        respond(fd, 200, "OK", "text/html; charset=utf-8",
+                DSPLUS_WEBUI_HTML, strlen(DSPLUS_WEBUI_HTML));
+        return;
+    }
+
+    if (is_get && strcmp(target, "/api/state") == 0) {
+        handle_state(fd);
+        return;
+    }
+
+    if (is_post && strcmp(target, "/api/select") == 0) {
+        handle_select(fd, have);
+        return;
+    }
+
+    if (is_post && strcmp(target, "/api/save") == 0) {
+        handle_save(fd, have);
+        return;
+    }
+
+    if (is_post && strcmp(target, "/api/reset") == 0) {
+        handle_reset(fd, have);
+        return;
+    }
+
+    if (is_get || is_post) {
+        respond_text(fd, 404, "Not Found", "no such endpoint\n");
+        return;
+    }
+
+    respond_text(fd, 405, "Method Not Allowed", "GET or POST only\n");
+}
+
+/* ---- Server thread ------------------------------------------------------ */
+
+static int listen_socket(uint16_t port)
+{
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) {
+        DSPLUS_LOG("webui: socket() failed errno=%d", errno);
+        return -1;
+    }
+
+    int on = 1;
+    if (setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on)) != 0)
+        DSPLUS_LOG("webui: SO_REUSEADDR failed errno=%d", errno);
+
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    addr.sin_port = htons(port);
+
+    if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+        DSPLUS_LOG("webui: bind 0.0.0.0:%d failed errno=%d",
+                   (int)port, errno);
+        close(fd);
+        return -1;
+    }
+
+    if (listen(fd, 4) != 0) {
+        DSPLUS_LOG("webui: listen failed errno=%d", errno);
+        close(fd);
+        return -1;
+    }
+
+    return fd;
+}
+
+static void *server_thread(void *arg)
+{
+    (void)arg;
+
+    g_listen_fd = listen_socket(DSPLUS_WEBUI_PORT);
+    if (g_listen_fd < 0) {
+        DSPLUS_LOG("webui: local UI disabled, input path unaffected");
+        return NULL;
+    }
+
+    DSPLUS_LOG("webui listening on http://0.0.0.0:%d", (int)DSPLUS_WEBUI_PORT);
+
+    while (!g_stop) {
+        struct pollfd pfd;
+
+        pfd.fd = g_listen_fd;
+        pfd.events = POLLIN;
+        pfd.revents = 0;
+
+        int pr = poll(&pfd, 1, DSPLUS_WEBUI_POLL_MS);
+        if (pr < 0) {
+            if (errno == EINTR)
+                continue;
+            break;
+        }
+        if (pr == 0)
+            continue;
+        if (!(pfd.revents & POLLIN))
+            continue;
+
+        struct sockaddr_in peer;
+        socklen_t plen = (socklen_t)sizeof(peer);
+
+        int cfd = accept(g_listen_fd, (struct sockaddr *)&peer, &plen);
+        if (cfd < 0) {
+            if (errno == EINTR)
+                continue;
+            if (g_stop)
+                break;
+            continue;
+        }
+
+        set_timeouts(cfd);
+        handle_client(cfd);
+        shutdown(cfd, SHUT_RDWR);
+        close(cfd);
+    }
+
+    if (g_listen_fd >= 0) {
+        close(g_listen_fd);
+        g_listen_fd = -1;
+    }
+
+    DSPLUS_LOG("webui: listener closed");
+    return NULL;
+}
+
+/* ---- Lifecycle ---------------------------------------------------------- */
+
+int dsplus_webui_start(void)
+{
+    if (g_started)
+        return 0;
+
+    pthread_mutex_init(&g_state.lock, NULL);
+
+    memset(&g_state.tel, 0, sizeof(g_state.tel));
+    g_state.tel.raw_lx = g_state.tel.raw_ly = 128;
+    g_state.tel.raw_rx = g_state.tel.raw_ry = 128;
+    g_state.tel.out_lx = g_state.tel.out_ly = 128;
+    g_state.tel.out_rx = g_state.tel.out_ry = 128;
+    snprintf(g_state.tel.model, sizeof(g_state.tel.model), "%s", "unknown");
+    snprintf(g_state.tel.firmware, sizeof(g_state.tel.firmware), "%s", "-");
+
+    /* Every slot is read once here, before the thread exists, so the HTTP
+     * side never calls the loader (whose scratch buffer is shared) while the
+     * input loop might be cycling profiles. */
+    for (int slot = 0; slot < DSPLUS_PROFILE_SLOTS; slot++)
+        dsplus_profile_load(slot, &g_state.profiles[slot]);
+
+    g_state.active_slot = dsplus_profile_active_load();
+    if (g_state.active_slot < 0 || g_state.active_slot >= DSPLUS_PROFILE_SLOTS)
+        g_state.active_slot = 0;
+
+    g_state.pending_select = -1;
+    g_state.pending_apply = -1;
+
+    /* A dropped browser connection must not raise SIGPIPE and take the whole
+     * payload down with it. */
+    signal(SIGPIPE, SIG_IGN);
+
+    g_stop = 0;
+
+    if (pthread_create(&g_thread, NULL, server_thread, NULL) != 0) {
+        DSPLUS_LOG("webui: cannot create server thread errno=%d", errno);
+        return -1;
+    }
+
+    g_started = true;
+    return 0;
+}
+
+void dsplus_webui_stop(void)
+{
+    if (!g_started)
+        return;
+
+    g_stop = 1;
+
+    /* Wake a blocked poll()/accept() right away; the thread closes the socket
+     * itself so the descriptor is never closed under it. */
+    if (g_listen_fd >= 0)
+        shutdown(g_listen_fd, SHUT_RDWR);
+
+    pthread_join(g_thread, NULL);
+    g_started = false;
+}
+
+void dsplus_webui_publish(const dsplus_transform_t *t,
+                          const dsplus_telemetry_t *tel)
+{
+    if (!g_started || !tel)
+        return;
+
+    pthread_mutex_lock(&g_state.lock);
+    g_state.tel = *tel;
+
+    if (t && t->slot >= 0 && t->slot < DSPLUS_PROFILE_SLOTS) {
+        /* Mirror the live profile, but never over a change the HTTP side has
+         * queued and the input loop has not applied yet: that copy is newer.
+         * Same rule for the active slot while a select is pending. */
+        if (g_state.pending_apply != t->slot)
+            g_state.profiles[t->slot] = t->profile;
+        if (g_state.pending_select < 0)
+            g_state.active_slot = t->slot;
+    }
+    pthread_mutex_unlock(&g_state.lock);
+}
+
+void dsplus_webui_sync(dsplus_transform_t *t)
+{
+    if (!g_started || !t)
+        return;
+
+    pthread_mutex_lock(&g_state.lock);
+
+    if (g_state.pending_select >= 0) {
+        int slot = g_state.pending_select;
+        g_state.pending_select = -1;
+
+        g_state.active_slot = slot;
+        t->slot = slot;
+        t->profile = g_state.profiles[slot];
+    }
+
+    if (g_state.pending_apply >= 0) {
+        int slot = g_state.pending_apply;
+        g_state.pending_apply = -1;
+
+        if (slot == t->slot)
+            t->profile = g_state.profiles[slot];
+    }
+
+    pthread_mutex_unlock(&g_state.lock);
+}
+
+

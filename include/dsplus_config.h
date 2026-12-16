@@ -1,0 +1,88 @@
+/*
+ * DualSensePlus+ - shared configuration and identity.
+ *
+ * Phase 1A: profiles, per-stick/trigger tuning and button remap. Everything in
+ * this tree is read-only with respect to the controller's NVS flash: there is
+ * no unlock opcode and no calibration write anywhere in this project. See
+ * include/ds5_hid.h for the single, deliberately narrow NVS lock-status
+ * *query*, which this build compiles out entirely.
+ */
+
+#ifndef DSPLUS_CONFIG_H
+#define DSPLUS_CONFIG_H
+
+#include <ps5/klog.h>
+
+/* ---- Identity (do not vary: the log prefix is how the PS5 side is grepped) */
+
+#define DSPLUS_NAME         "DualSensePlus+"
+#define DSPLUS_LOG_PREFIX   "[DualSensePlus+]"
+#define DSPLUS_SLUG         "dualsenseplus"
+#define DSPLUS_BINARY       "out/dualsenseplus.elf"
+#define DSPLUS_DATA_DIR     "/data/dualsenseplus"
+#define DSPLUS_LOG_PATH     DSPLUS_DATA_DIR "/dsplus.log"
+#define DSPLUS_PID_PATH     DSPLUS_DATA_DIR "/dsplus.pid"
+
+/* ---- Controller identity */
+
+#define DSPLUS_VID                  0x054C
+#define DSPLUS_PID_DUALSENSE        0x0CE6
+#define DSPLUS_PID_DUALSENSE_EDGE   0x0DF2
+
+/* USB DualSense input report 0x01 is 64 bytes including the report ID.
+ * The kernel HID descriptor declares exactly this length, so every buffer
+ * that crosses the boundary is this size and zero padded. */
+#define DSPLUS_DS5_REPORT_LEN       64
+#define DSPLUS_DS5_REPORT_ID_INPUT  0x01
+
+/* ---- Timing */
+
+#define DSPLUS_FRAME_MS             4     /* ~250 Hz poll of the IN endpoint */
+#define DSPLUS_SCAN_INTERVAL_MS     100   /* USB rescan while unplugged */
+
+/* While no controller is attached the virtual pad keeps reporting neutral
+ * frames at this cadence, so the slot never goes silent and the system never
+ * decides the pad vanished. */
+#define DSPLUS_IDLE_SUBMIT_MS       50
+
+/* Resting drift baseline is sampled this long after connect. */
+#define DSPLUS_DRIFT_SAMPLE_MS      500
+
+/* Profile cycle combo: hold both thumbstick clicks for
+ * DSPLUS_PROFILE_HOLD_MS to advance to the next profile slot. Both clicks are
+ * masked out of the emitted pad frame while held, so the gesture never
+ * reaches ShellUI or nxHENPS5's DebugMenu : CEX shortcut. */
+#define DSPLUS_PROFILE_COMBO_NAME   "L3 + R3"
+#define DSPLUS_PROFILE_HOLD_MS      1000
+
+/* Feature report transactions are abandoned after this long; the device
+ * handle is then poisoned until the next reconnect. */
+#define DSPLUS_FEATURE_TIMEOUT_MS   1000
+
+/* NVS lock-status query (HID SET_REPORT 0x80 {03 03}, then GET_REPORT 0x81).
+ *
+ * 0 keeps every SET_REPORT out of this build so the corrected HID path is
+ * verified with live input, resting drift and the remap toggle alone; only
+ * the read-only GET_REPORT 0x20 identity read is issued. Set to 1 to re-enable
+ * the read-only lock-state query. Neither value introduces an unlock opcode
+ * or a calibration write. */
+#define DSPLUS_ENABLE_NVS_STATUS    0
+
+/* Consecutive failed virtual pad submits before the pad is torn down and
+ * registered again. One-off failures are ignored so a live pad is never
+ * replaced needlessly. */
+#define DSPLUS_VPAD_MAX_FAILURES    25
+
+/* ---- Logging
+ *
+ * Every line goes to three places at once: the PS5 kernel log (klog), stdout
+ * (line buffered, so a payload listener that keeps reading the socket streams
+ * it live), and /data/dualsenseplus/dsplus.log for retrieval over FTP.
+ */
+void dsplus_log_open(void);
+void dsplus_log_close(void);
+void dsplus_log_emit(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+
+#define DSPLUS_LOG(fmt, ...) dsplus_log_emit(fmt, ##__VA_ARGS__)
+
+#endif /* DSPLUS_CONFIG_H */
