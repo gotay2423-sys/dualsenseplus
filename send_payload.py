@@ -27,6 +27,7 @@ import time
 
 DEFAULT_PORT = 9021
 DEFAULT_HOST = os.environ.get("PS5_HOST", "ps5")
+WEBUI_PORT = 8899
 
 
 def parse_args() -> argparse.Namespace:
@@ -56,7 +57,65 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="after uploading, keep printing payload output until Ctrl+C",
     )
+    parser.add_argument(
+        "--no-stop",
+        action="store_true",
+        help="do not ask an already-running instance to shut down first",
+    )
     return parser.parse_args()
+
+
+def stop_existing_instance(host: str, webui_port: int = WEBUI_PORT) -> None:
+    """Ask a running payload to exit cleanly before the new one is uploaded.
+
+    The payload serves POST /api/shutdown on its own web UI port, which releases
+    USB and /dev/hid through its normal exit path. Without this the replacement
+    copy would start while the old one still owns the controller and would run
+    blind until the old process happened to be killed.
+    """
+    try:
+        probe = socket.create_connection((host, webui_port), timeout=1.0)
+    except OSError:
+        # Nothing listening on the web UI port: no previous instance.
+        return
+
+    request = (
+        f"POST /api/shutdown HTTP/1.1\r\n"
+        f"Host: {host}\r\n"
+        f"Content-Length: 0\r\n"
+        f"Connection: close\r\n"
+        f"\r\n"
+    ).encode("ascii")
+
+    print("requested clean shutdown of running DualSensePlus+ instance...")
+    try:
+        probe.settimeout(2.0)
+        probe.sendall(request)
+        while probe.recv(4096):
+            pass
+    except OSError:
+        # A reset once the payload exits is expected; the port probe decides.
+        pass
+    finally:
+        probe.close()
+
+    deadline = time.monotonic() + 3.0
+    while time.monotonic() < deadline:
+        try:
+            closing = socket.create_connection((host, webui_port), timeout=0.4)
+        except OSError:
+            # Refused: the old listener is gone and the descriptors behind it
+            # are closing now.
+            time.sleep(0.25)
+            print("previous instance stopped, uploading the new payload")
+            return
+        closing.close()
+        time.sleep(0.15)
+
+    print(
+        f"warning: port {webui_port} still open after 3 s, "
+        "the new payload may find the controller busy"
+    )
 
 
 def follow_output(sock: socket.socket) -> None:
@@ -92,6 +151,11 @@ def main() -> int:
     if not payload.startswith(b"\x7fELF"):
         print(f"error: {args.elf} is not an ELF file", file=sys.stderr)
         return 1
+
+    # Stop whatever is already running before the listener starts this copy:
+    # the old instance still owns USB interface 0 and /dev/hid until it exits.
+    if not args.no_stop:
+        stop_existing_instance(args.host)
 
     print(f"sending {len(payload)} bytes to {args.host}:{args.port} ...")
     started = time.monotonic()

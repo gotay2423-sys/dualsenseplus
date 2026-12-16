@@ -51,6 +51,12 @@ typedef struct {
 
     /* DualSense Edge only; always false on a standard DualSense. */
     bool fn1, fn2, left_paddle, right_paddle;
+
+    /* Battery status byte 53: low nibble is a 0..10 level, high nibble the
+     * charge state (0 = discharging, 1 = charging, 2 = full). Anything else is
+     * reported as state 3 (unknown/fault) with 0%. */
+    uint8_t battery_pct;      /* 0..100                                    */
+    uint8_t battery_state;    /* 0 dischg, 1 charging, 2 full, 3 unknown    */
 } dsplus_input_t;
 
 /* Feature report 0x20, "firmware info", 64 bytes. */

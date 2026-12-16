@@ -17,8 +17,10 @@
  * behind an explicit confirmation.
  */
 
+#include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <netinet/in.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdbool.h>
@@ -26,6 +28,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
+#include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -73,10 +77,112 @@ static bool pid_alive(long pid)
     return pid > 0 && kill((pid_t)pid, 0) == 0;
 }
 
+/* One short-timeout loopback connection to the local web UI port. Returns the
+ * connected socket, or -1 within a second when nothing is listening there. */
+static int probe_loopback(int timeout_ms)
+{
+    struct sockaddr_in addr;
+    struct timeval tv;
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+
+    if (fd < 0)
+        return -1;
+
+    tv.tv_sec = timeout_ms / 1000;
+    tv.tv_usec = (long)(timeout_ms % 1000) * 1000L;
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = htons(DSPLUS_WEBUI_PORT);
+
+    if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+        close(fd);
+        return -1;
+    }
+
+    return fd;
+}
+
+/* ---- Clean hand-over ---------------------------------------------------
+ *
+ * A redeploy that starts before the old copy has released USB interface 0 and
+ * /dev/hid would run blind, so the previous instance is asked to leave through
+ * its own POST /api/shutdown first. That endpoint answers 200 and then stops
+ * the listener, which makes "port 8899 refuses connections" exactly the proof
+ * that the old copy finished its normal exit path.
+ *
+ * Returns true only when an old instance was found and did exit. false means
+ * "no old instance" (nothing listening) or "it is still there after 3 s"; in
+ * both cases the caller falls back to the pid-file path below.
+ */
+static bool request_old_instance_shutdown(void)
+{
+    static const char req[] =
+        "POST /api/shutdown HTTP/1.1\r\n"
+        "Host: 127.0.0.1\r\n"
+        "Content-Length: 0\r\n"
+        "Connection: close\r\n"
+        "\r\n";
+    char drain[128];
+    int fd = probe_loopback(1000);
+
+    /* ECONNREFUSED here is the common case: no previous copy is running. */
+    if (fd < 0)
+        return false;
+
+    DSPLUS_LOG("existing instance answered on 127.0.0.1:%d, waiting for clean exit",
+               DSPLUS_WEBUI_PORT);
+
+    ssize_t ignored = send(fd, req, sizeof(req) - 1, 0);
+    (void)ignored;
+
+    /* Read to EOF so the 200 reply and the peer's close are both consumed
+     * before the socket is dropped. */
+    for (;;) {
+        ssize_t n = recv(fd, drain, sizeof(drain), 0);
+        if (n < 0) {
+            if (errno == EINTR)
+                continue;
+            break;
+        }
+        if (n == 0)
+            break;
+    }
+
+    close(fd);
+
+    /* Up to 3 s for the port to stop accepting, probed every 100 ms. */
+    for (int i = 0; i < 30; i++) {
+        int probe = probe_loopback(200);
+
+        if (probe < 0) {
+            /* The listener is gone; the descriptors behind it are closed a
+             * moment later, so give the hand-over one more beat. */
+            sleep_ms(200);
+            DSPLUS_LOG("previous instance exited cleanly, taking over");
+            return true;
+        }
+
+        close(probe);
+        sleep_ms(100);
+    }
+
+    DSPLUS_LOG("previous instance on port %d did not stop within 3 s",
+               DSPLUS_WEBUI_PORT);
+    return false;
+}
+
 static int check_instance(void)
 {
     char buf[32];
     long self = (long)getpid();
+
+    /* Before the pid file and before /dev/hid: a payload host can give two
+     * copies the same pid, and only the old copy can release the controller. */
+    (void)request_old_instance_shutdown();
 
     int fd = open(DSPLUS_PID_PATH, O_RDONLY);
     if (fd >= 0) {
@@ -325,6 +431,9 @@ static void telemetry_idle(dsplus_telemetry_t *tel)
     tel->raw_buttons = 0;
     tel->out_buttons = 0;
     tel->edge_lb = tel->edge_rb = tel->edge_fn_l = tel->edge_fn_r = false;
+    tel->battery_pct = 0;
+    tel->battery_state = 3;
+    tel->mute = false;
     tel->nvs_valid = false;
     tel->nvs_locked = false;
     tel->nvs_raw = 0;
@@ -362,6 +471,10 @@ static void telemetry_frame(dsplus_telemetry_t *tel,
     tel->edge_rb = in->right_paddle;
     tel->edge_fn_l = in->fn1;
     tel->edge_fn_r = in->fn2;
+
+    tel->battery_pct = in->battery_pct;
+    tel->battery_state = in->battery_state;
+    tel->mute = in->mute;
 
     tel->frames = frames;
 }
@@ -621,7 +734,7 @@ int main(void)
 
     DSPLUS_LOG("waiting for a USB DualSense (VID %04X)...", DSPLUS_VID);
 
-    while (!g_stop) {
+    while (!g_stop && !dsplus_webui_shutdown_requested()) {
         uint64_t now = mono_ms();
 
         /* Anything the web UI queued (slot switch, saved profile) lands here,

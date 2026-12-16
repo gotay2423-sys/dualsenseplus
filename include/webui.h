@@ -81,6 +81,12 @@ typedef struct {
 
     bool     edge_lb, edge_rb, edge_fn_l, edge_fn_r;
 
+    /* Battery and mute come straight from the input report; they are only
+     * meaningful while connected. state 3 / pct 0 means "no reading". */
+    uint8_t  battery_pct;
+    uint8_t  battery_state;
+    bool     mute;
+
     /* Read-only NVS lock state, filled once per connect from feature
      * 0x80/0x81. valid=false means the query was disabled or failed. */
     bool     nvs_valid;
@@ -105,6 +111,16 @@ int  dsplus_webui_start(void);
 /* Signal the thread, close the listening socket and join. Safe to call when
  * the UI never started. */
 void dsplus_webui_stop(void);
+
+/* True once POST /api/shutdown has been answered. The input loop watches this
+ * so a redeploy can stop the running payload from a browser or from the
+ * uploader itself, through the same clean exit path as SIGTERM. */
+bool dsplus_webui_shutdown_requested(void);
+
+/* True while the listening socket is bound. A second copy asks the instance
+ * holding port 8899 to exit before it claims USB or /dev/hid; a failed bind
+ * (EADDRINUSE on another copy, or a port clash) is visible here. */
+bool dsplus_webui_is_listening(void);
 
 /* Copy one telemetry snapshot in and mirror the transform's live profile for
  * its slot. Called from the input loop; holds the lock for a few microseconds

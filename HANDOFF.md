@@ -8,8 +8,9 @@ C ELF payload for **PS5 firmware 13.60** that (a) takes a USB DualSense away fro
 driver through FreeBSD `ugen`, (b) reads identity/firmware/NVS lock state and, only through the
 gated Phase 3B wizard, writes the controller's stick calibration, and (c) forwards live,
 transformed input through a single persistent `/dev/hid` virtual pad.
-Phase 0 is hardware-confirmed. Phase 0.5 (four fixes) is code-complete and builds clean
-but has **not** run on hardware yet.
+Phase 0 is hardware-confirmed. Phases 1-3 (1000 Hz poll, LEDs, NVS status, adaptive triggers,
+battery/mute, curve preview) are code-complete and build clean but have **not** run on
+hardware yet.
 
 ## Hard rules (do not vary)
 
@@ -25,7 +26,7 @@ but has **not** run on hardware yet.
 
 ## Paths
 
-- Project: `C:\Users\gotay\Projects\DualSensePlus+` (not a git repo)
+- Project: `C:\Users\gotay\Projects\DualSensePlus+` (git repo; Step 2 landed as `51e82d1`)
 - SDK: `C:\Users\gotay\ps5-payload-sdk` (Windows-native port; `clang version 23.1.7`, target
   `x86_64-sie-ps5`; **no version metadata**, so any release-number claim is unverified)
 - LLVM tools: `C:\ps5llvm\bin` (`llvm-readobj`, `llvm-nm`, `llvm-strip`, `llvm-strings`)
@@ -49,7 +50,7 @@ make clean
 python3 send_payload.py out/dualsenseplus.elf --follow
 ```
 
-Current sizes: **313,584** (unstripped) / **181,584** (stripped). Shape: `SharedObject (0x3)`,
+Current sizes: **340,472** (unstripped) / **197,968** (stripped). Shape: `SharedObject (0x3)`,
 `EM_X86_64`, `Entry 0x0`, empty `.init_array` — matches a reference build of `samples/hello_world`.
 
 Link line, for reference:
@@ -64,8 +65,8 @@ Link line, for reference:
 | `src/main.c` | banner, single-instance guard, connect/disconnect state machine, neutral idle frames |
 | `src/dsplus_log.c` | klog + stdout + `/data` log fan-out, per-line flush |
 | `src/usb_ugen.c` | ugen scan, config-descriptor walk to the HID interface (class 0x03), driver query/detach/claim on that interface, interrupt endpoint open, `USB_DO_REQUEST` wrappers with `wIndex` = HID interface |
-| `src/ds5_hid.c` | report 0x01 parse, feature 0x20 GET, read-only NVS status query (`0x80`/`0x81`, `DSPLUS_ENABLE_NVS_STATUS`), feature trylock + handle poisoning; Phase 3B calibration block (`0x82`/`0x83` + the `0x80` unlock/lock pair, `DSPLUS_ENABLE_NVS_CAL`) |
-| `src/profile.c` | four profile slots under `/data/dualsenseplus/profiles/`, defaults, clamped key=value load/save, active slug |
+| `src/ds5_hid.c` | report 0x01 parse (sticks, buttons, battery), feature 0x20 GET, read-only NVS status query (`0x80`/`0x81`, `DSPLUS_ENABLE_NVS_STATUS`), feature trylock + handle poisoning, Output report `0x02` (lightbar, player LEDs, L2/R2 adaptive triggers); Phase 3B calibration block (`0x82`/`0x83` + the `0x80` unlock/lock pair, `DSPLUS_ENABLE_NVS_CAL`) |
+| `src/profile.c` | four profile slots under `/data/dualsenseplus/profiles/`, defaults, clamped key=value load/save, active slug, per-trigger hardware mode (`l2/r2_trig_mode`, `_trig_start`, `_trig_strength`) |
 | `src/transform.c` | both-stick drift baseline, per-stick deadzone/outer/centre + six curves, per-trigger deadzone and hair snap, 18-source remap table, L3+R3 profile cycle and masking |
 | `src/vpad.c` | `/dev/hid` add/insert/del, single-registration guard |
 | `src/webui.c` | one pthread HTTP/1.1 server on `0.0.0.0:8899`, snapshot mutex, `/api/state`, `/api/select`, `/api/save`, `/api/reset`, `/api/calibrate` |
@@ -112,8 +113,9 @@ Link line, for reference:
    sticky header with a Connected/Disconnected pill (model, firmware, VID:PID) and four
    tabs that follow hardware L3+R3 switches; two canvases polled every 120 ms with
    inner/outer deadzone rings, dim raw dot, bright transformed dot, drift coordinates,
-   L2/R2 bars, Edge LB/RB/FnL/FnR state; full tuning form per slot plus Apply & Save and
-   Reset Slot with an inline toast.
+   L2/R2 bars, Edge LB/RB/FnL/FnR state, battery percentage/state and a MUTE flag; a live
+   response-curve graph per stick that follows the unsaved sliders; full tuning form per slot
+   plus Apply & Save and Reset Slot with an inline toast.
 5. **Threading rules** — `dsplus_profile_load()` has a `static` scratch buffer, so only
    the input thread ever calls it; the web thread loads all four slots once *before* it
    starts, and save/reset work on stack copies. `dsplus_webui_publish()` refuses to
@@ -141,6 +143,20 @@ Finish even when the store failed. Otherwise the HTTP surface can only read and 
    `confirm=YES`. Standard DualSense only (`054C:0CE6`); the Edge is refused. A successful
    store restarts the software drift baseline so the live canvases match the new centre.
    See "Still needs a live PS5" for what is not yet confirmed.
+4. **Adaptive triggers (Step 2)** — per-profile L2/R2 hardware modes `OFF`, `HAIR_WALL`,
+   `CLICK_STOP`, `RIGID` (`dsplus_trig_mode_t`), each with a stop zone `0..9` and force `1..8`.
+   The effect travels in the *same* Output report `0x02` as the lightbar, so a slot change
+   updates lights and both trigger blocks in one interrupt transfer. `OFF` writes the `0x05`
+   "no effect" block, which deliberately clears whatever a game left behind.
+5. **Battery and mute (Step 3)** — input report byte 53: low nibble = fuel level, high nibble
+   = charge state (`0` discharging, `1` charging, `2` full, anything else "unknown"). Surfaced
+   as `battery:{pct,state}` plus `mute` in `/api/state` and in the UI header line
+   (`Batt 82%`, `Batt 82% (Chg)`, `Batt 100% (Full)`, `Batt ?`, plus ` / MUTE`).
+6. **Curve preview (Step 3)** — a canvas under each stick's curve controls redraws instantly
+   from the *unsaved form values*: deadzone band, outer-clamp band, dashed linear reference,
+   the composite transfer curve, and a live dot showing where the thumb currently sits on it.
+   The JS evaluator mirrors `apply_curve()` in `src/transform.c` (same six shapes, same +/-5
+   QUICK/PRECISE blend), so what the graph shows is what the engine will output.
 
 ## Verified constants (hard-won — do not re-derive)
 
@@ -151,6 +167,13 @@ Finish even when the store failed. Otherwise the HTTP surface can only read and 
   active `0x17`, floats `0x78`.
 - DS5 input report `0x01` = 64 B: lx1 ly2 rx3 ry4 l2 5 r2 6 seq 7 buttons[0..3] 8..11, hat low
   nibble, square b4/cross b5/circle b6/triangle b7, PS b0/touchpad b1/**mute b2**, Edge FN b4/b5.
+  **Byte 53 = battery:** low nibble 0..10 fuel level, high nibble 0 discharging / 1 charging /
+  2 full (anything else = unknown). Percentage is `level*10+5`, capped at 100.
+- Output report `0x02` (Interrupt OUT, 48 B): id 0, valid0 1, valid1 2, valid2 39, lightbar setup
+  42, player LEDs 44, RGB 45/46/47. Valid1 bits: lightbar `0x04`, player `0x10`; valid2 setup
+  `0x01`. Adaptive triggers: valid0 right `0x04` / left `0x08`; 11-byte blocks at **R=11, L=22**.
+  Block byte 0 mode: `0x05` off, `0x21` Feedback (u16 zone mask + ten 3-bit forces),
+  `0x25` Weapon (u16 zone mask + one force byte).
 - Feature `0x20` (64 B): build_date @1 (11), build_time @12 (8), fw_type LE16 @20, sw_series
   LE16 @22, hw_version LE32 @24, fw_version LE32 @28, update_version LE16 @44.
 - NVS: SET `0x80` with `{0x80,0x03,0x03}`, 40 ms settle, GET `0x81`; status word BE at offset 1;
@@ -186,6 +209,13 @@ Finish even when the store failed. Otherwise the HTTP surface can only read and 
   every step. Confirm the `{80 03 02 65 32 40 0C}` unlock is accepted on 13.60, that a
   temporary centre-only run visibly moves the resting dot afterwards, and that Finish always
   leaves the badge at LOCKED.
+- Adaptive triggers: the `0x21`/`0x25` block layouts are the community-verified shape, not
+  Sony-documented. The `output 0x02: ... L2=MODE(start,strength) R2=...` log line prints what
+  was sent; confirm on hardware that `HAIR_WALL`/`CLICK_STOP`/`RIGID` feel distinct, that
+  `OFF` really releases a game's effect, and that a slot switch does not need a re-plug.
+- Battery: byte 53 as specified gives a plausible percentage on a charged and a low pack;
+  if it reads a constant `Batt ?`, this offset is the first thing to re-check. Mute is read
+  from button byte 2 bit 2 and should follow the physical mute button.
 
 ## Known quirks (benign, investigated)
 
@@ -210,3 +240,9 @@ Finish even when the store failed. Otherwise the HTTP surface can only read and 
    until slot 3, which swaps them; verify the clicks never reach ShellUI or `DebugMenu : CEX`.
 5. Edit `profile_1.cfg` (e.g. `rs_curve=STEADY`), replug, confirm the log shows the new value.
 6. Send the ELF twice and confirm the pid guard takes over instead of creating a second pad.
+7. Step 2 check: switch to slot 1 (`FPS Crisp`, L2 `HAIR_WALL` / R2 `CLICK_STOP`), feel both
+   triggers, then set a trigger to `OFF` in the UI and confirm the game's own effect returns.
+   Every push logs `output 0x02: rc=0 ... L2=... R2=...`.
+8. Step 3 check: watch the header show `Batt <n>%` (and `(Chg)` with the cable in), press mute
+   and see ` / MUTE` appear; drag deadzone/curve sliders and confirm the graph under the stick
+   redraws before saving.

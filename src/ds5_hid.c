@@ -215,6 +215,30 @@ int dsplus_hid_parse(const uint8_t *buf, int len, dsplus_input_t *out)
     out->left_paddle  = (out->buttons[2] & 0x40) != 0;
     out->right_paddle = (out->buttons[2] & 0x80) != 0;
 
+    /* Battery: byte 53 packs a 4-bit charge state over a 4-bit fuel level.
+     * Level 10 is kept as 100% rather than 105, and an unrecognised state is
+     * surfaced as "unknown" instead of a number that looks real. */
+    {
+        uint8_t st = buf[53];
+        uint8_t level = (uint8_t)(st & 0x0F);
+        uint8_t chg = (uint8_t)((st >> 4) & 0x0F);
+
+        if (chg == 0x02) {
+            out->battery_state = 2;
+            out->battery_pct = 100;
+        } else if (chg == 0x00 || chg == 0x01) {
+            int pct = (int)level * 10 + 5;
+
+            if (pct > 100)
+                pct = 100;
+            out->battery_state = chg;
+            out->battery_pct = (uint8_t)pct;
+        } else {
+            out->battery_state = 3;
+            out->battery_pct = 0;
+        }
+    }
+
     return 0;
 }
 

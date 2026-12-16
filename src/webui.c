@@ -68,6 +68,7 @@ typedef struct {
 static dsplus_webui_state_t g_state;
 static pthread_t            g_thread;
 static volatile int         g_stop;
+static volatile int         g_shutdown_req;   /* POST /api/shutdown arrived  */
 static volatile int         g_listen_fd = -1;
 static bool                 g_started;
 
@@ -442,6 +443,11 @@ static size_t build_state_json(char *out, size_t cap)
                tel.edge_fn_r ? "true" : "false");
 
     len = jadd(out, cap, len,
+               "\"battery\":{\"pct\":%u,\"state\":%u},\"mute\":%s,",
+               (unsigned)tel.battery_pct, (unsigned)tel.battery_state,
+               tel.mute ? "true" : "false");
+
+    len = jadd(out, cap, len,
                "\"nvs\":{\"valid\":%s,\"locked\":%s,\"raw\":%u},",
                tel.nvs_valid ? "true" : "false",
                tel.nvs_locked ? "true" : "false",
@@ -577,6 +583,26 @@ static void handle_reset(int fd, int blen, const char *query,
     DSPLUS_LOG("webui reset slot=%d", slot);
 
     respond_json(fd, 200, "OK", k_ok_true);
+}
+
+/* ---- Clean shutdown endpoint --------------------------------------------
+ *
+ * A redeploy cannot claim USB or /dev/hid while the old copy still holds them,
+ * and SIGTERM from the uploader is not always reliable across payload hosts
+ * that share a pid. This endpoint is the hand-over: it answers 200 first, then
+ * stops the listener, so the input loop sees the request in its own loop
+ * condition and runs the normal exit path (vpad close, ugen close, pid file).
+ */
+static void handle_shutdown(int fd)
+{
+    DSPLUS_LOG("webui: shutdown requested via HTTP");
+
+    g_shutdown_req = 1;
+
+    respond_json(fd, 200, "OK", k_ok_true);
+
+    /* Reply is on the socket now; stop accepting anything further. */
+    g_stop = 1;
 }
 
 /* ---- Phase 3B calibration endpoint -------------------------------------- */
@@ -849,6 +875,11 @@ static void handle_client(int fd)
         return;
     }
 
+    if (is_post && strcmp(target, "/api/shutdown") == 0) {
+        handle_shutdown(fd);
+        return;
+    }
+
     if (is_get || is_post) {
         respond_text(fd, 404, "Not Found", "no such endpoint\n");
         return;
@@ -993,6 +1024,7 @@ int dsplus_webui_start(void)
     signal(SIGPIPE, SIG_IGN);
 
     g_stop = 0;
+    g_shutdown_req = 0;
 
     if (pthread_create(&g_thread, NULL, server_thread, NULL) != 0) {
         DSPLUS_LOG("webui: cannot create server thread errno=%d", errno);
@@ -1017,6 +1049,16 @@ void dsplus_webui_stop(void)
 
     pthread_join(g_thread, NULL);
     g_started = false;
+}
+
+bool dsplus_webui_shutdown_requested(void)
+{
+    return g_shutdown_req != 0;
+}
+
+bool dsplus_webui_is_listening(void)
+{
+    return g_listen_fd >= 0;
 }
 
 void dsplus_webui_publish(const dsplus_transform_t *t,
