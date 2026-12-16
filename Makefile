@@ -17,6 +17,7 @@ TARGET := out/dualsenseplus.elf
 
 SRCS := src/main.c \
         src/dsplus_log.c \
+        src/dsplus_notify.c \
         src/usb_ugen.c \
         src/ds5_hid.c \
         src/profile.c \
@@ -25,6 +26,7 @@ SRCS := src/main.c \
         src/webui.c
 
 HDRS := include/dsplus_config.h \
+        include/dsplus_notify.h \
         include/usb_ugen.h \
         include/ds5_hid.h \
         include/profile.h \

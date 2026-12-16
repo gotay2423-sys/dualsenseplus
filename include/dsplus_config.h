@@ -23,6 +23,10 @@
 #define DSPLUS_LOG_PATH     DSPLUS_DATA_DIR "/dsplus.log"
 #define DSPLUS_PID_PATH     DSPLUS_DATA_DIR "/dsplus.pid"
 
+/* Global UI preferences (today only "toasts_enabled"), kept apart from the
+ * per-slot profile files so a profile export never carries them. */
+#define DSPLUS_SETTINGS_PATH DSPLUS_DATA_DIR "/settings.cfg"
+
 /* ---- Controller identity */
 
 #define DSPLUS_VID                  0x054C

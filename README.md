@@ -21,7 +21,10 @@ What it does, in one payload:
    screen and games see a normal DualSense - including across cable pulls;
 6. serves a self-contained mobile web UI on port **8899** with live telemetry,
    every tuning value, profile export/import, the gated calibration wizard and
-   a clean remote stop.
+   a clean remote stop;
+7. reports what happened on the TV itself - ready, connected, profile changed,
+   calibration result, stopped - through non-blocking on-screen toasts that
+   never touch the input loop.
 
 **Deliberately absent:** any game hook, any `libScePad` patching, any automatic
 NVS or calibration write.
@@ -83,7 +86,7 @@ make strip      # -> out/dualsenseplus.stripped.elf
 make clean
 ```
 
-Current sizes: **372,336 B** unstripped, **214,344 B** stripped.
+Current sizes: **382,160 B** unstripped, **214,352 B** stripped.
 
 ## Send, and hot redeploy
 
@@ -123,6 +126,8 @@ every launch and flushed per line, so it always describes the running instance.
 
 `/data/dualsenseplus/dsplus.pid` holds the running pid; `SIGTERM` / `SIGINT`
 delete both virtual pads, close every ugen descriptor and remove the pid file.
+`/data/dualsenseplus/settings.cfg` holds global UI preferences - today just
+`toasts_enabled=0|1` (see [TV toasts](#tv-toasts-v11a)).
 
 ## Expected startup log
 
@@ -132,6 +137,7 @@ delete both virtual pads, close every ugen descriptor and remove the pid file.
 [DualSensePlus+] data dir /data/dualsenseplus/ (log /data/dualsenseplus/dsplus.log)
 [DualSensePlus+] instance pid 104 recorded in /data/dualsenseplus/dsplus.pid
 [DualSensePlus+] profiles: created /data/dualsenseplus/profiles/profile_0.cfg (Default)
+[DualSensePlus+] notify: TV toasts enabled, worker thread up
 [DualSensePlus+] p1 profile=0 (Default)
 [DualSensePlus+]   LS dz 5% outer 0% LINEAR trim 0 rest fixed, RS dz 5% outer 0% LINEAR trim 0 rest fixed
 [DualSensePlus+]   L2 dz 0% hair 100% trig OFF(2,8), R2 dz 0% hair 100% trig OFF(2,8)
@@ -280,11 +286,13 @@ ELF. Open it from a phone on the same network.
 | `POST /api/save` | `slot=` plus `key=value` lines | apply and write that slot's `.cfg` |
 | `POST /api/reset` | `slot=0..3` | rewrite that slot with its built-in defaults |
 | `POST /api/calibrate` | `op=...` (+ `permanent=1&confirm=YES`) | queue one Phase 3B calibration step |
+| `POST /api/toasts` | `enabled=0\|1` and/or `test=1` | TV toast switch (persisted), or fire one test toast |
 | `POST /api/shutdown` | - | clean stop: releases USB and `/dev/hid`, removes the pid file |
 
 `GET /api/state` keeps every top-level key it always had, now describing the
 pad the page is viewing, and adds `"pad"` plus a compact `"pads"` array (one
-entry per player: `pad`, `connected`, `model`, `firmware`, `active`, `frames`).
+entry per player: `pad`, `connected`, `model`, `firmware`, `active`, `frames`)
+and `"toasts_enabled"`.
 
 The page polls every 120 ms and shows a **P1 / P2 switcher** above the profile
 tabs - a dot plus model and slot per player, `Disconnected` when that player has
@@ -293,12 +301,41 @@ transformed dot, drift coordinates), L2/R2 bars, Edge LB/RB/FnL/FnR state,
 battery percentage/state, mute, the lightbar colour, a live response-curve graph
 per stick that follows the unsaved sliders, the full tuning form per slot with
 Apply & Save / Reset Slot, chord / turbo / toggle controls, Export and Import,
-the calibration wizard, and a Stop button.
+the calibration wizard, a **TV Toasts: ON/OFF** switch with **Test Toast**, and
+a Stop button.
 
 The server is a single thread with 2 s socket timeouts and a short mutex around
 a small snapshot, so no browser can slow the USB read -> transform -> `/dev/hid`
 loop. If port 8899 cannot be bound the failure is logged once and the payload
 keeps running with file-only tuning.
+
+## TV toasts (v1.1a)
+
+On-screen notifications, sent through `sceKernelSendNotificationRequest()`:
+the payload is running, a controller connected or dropped, a profile changed,
+a calibration finished, the payload stopped.
+
+| When | Toast |
+| --- | --- |
+| start-up, once the web UI is up | `DualSensePlus+ v1.1 Ready` / `Web UI: port 8899` |
+| L3+R3, Edge Fn+face, `POST /api/select` | `DualSensePlus+ [P1]: Slot 1 - FPS Crisp` |
+| controller attached / cable out | `DualSensePlus+ [P1]: DualSense Edge connected` / `... disconnected` |
+| Phase 3B store, lock, or any failure | `DualSensePlus+ [P1]: cal ok - centre stored, NVS LOCKED` |
+| shutdown | `DualSensePlus+ Stopped` |
+
+The notification call blocks, so it never runs on the input loop: a dedicated
+worker thread owns every call, and the loop only formats and enqueues into a
+bounded queue (8 x 160 chars), dropping the oldest entry when it is full. Rapid
+slot changes on one player coalesce into one toast carrying the newest name
+(250 ms window, per player). Shutdown flushes for at most 150 ms and then joins,
+so exit never waits on the shell UI.
+
+The switch is global and persisted as `toasts_enabled=0|1` in
+`/data/dualsenseplus/settings.cfg` (default `1`; a missing or unreadable file
+means enabled). It is exposed as `"toasts_enabled"` in `GET /api/state` and set
+with `POST /api/toasts` (`enabled=0|1`). `test=1` fires
+`DualSensePlus+ Test Toast` immediately and ignores the switch, because a
+silently dropped test would prove nothing.
 
 ## Calibration (Phase 3B, gated)
 
@@ -316,7 +353,8 @@ live canvases match the new centre.
 
 ```
 Makefile
-include/dsplus_config.h   identity, timings, DSPLUS_MAX_PADS, log macro
+include/dsplus_config.h   identity, timings, DSPLUS_MAX_PADS, paths, log macro
+include/dsplus_notify.h   bounded TV toast queue, worker thread, persisted switch
 include/usb_ugen.h        ugen scan / claim / control transfers, open_excluding
 include/ds5_hid.h         report parsing, read-only feature reports, output 0x02, gated cal
 include/profile.h         profile slots, defaults, key=value storage
@@ -332,6 +370,7 @@ src/transform.c           the tuning engine
 src/vpad.c                /dev/hid add/insert/del, one instance per player
 src/webui.c               one-thread HTTP/1.1 server on port 8899
 src/dsplus_log.c          klog + stdout + /data log fan-out
+src/dsplus_notify.c       TV toasts: worker thread, bounded queue, settings.cfg
 send_payload.py           TCP sender, hot-redeploy via /api/shutdown, --follow
 ```
 
@@ -373,6 +412,9 @@ send_payload.py           TCP sender, hot-redeploy via /api/shutdown, --follow
 - The `0x21` / `0x25` adaptive trigger blocks feeling distinct on hardware and
   `OFF` really releasing a game's effect.
 - Stick Y direction passing straight through (Sony's 0 = up, 255 = down).
+- That a toast renders over a running game, and that the notification call is
+  slow enough to be worth the worker thread (it is kept off the input loop
+  either way).
 
 **Toolchain notes**
 

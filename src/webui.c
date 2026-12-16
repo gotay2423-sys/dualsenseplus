@@ -40,6 +40,7 @@
 #include <sys/types.h>
 #include <unistd.h>
 
+#include "dsplus_notify.h"
 #include "transform.h"
 #include "webui_html.h"
 
@@ -428,6 +429,7 @@ static size_t build_state_json(char *out, size_t cap)
     int slots[DSPLUS_MAX_PADS];
     int active;
     int view;
+    bool toasts;
 
     pthread_mutex_lock(&g_state.lock);
     view = g_state.view_pad;
@@ -439,6 +441,10 @@ static size_t build_state_json(char *out, size_t cap)
     memcpy(slots, g_state.pad_slots, sizeof(slots));
     active = slots[view];
     pthread_mutex_unlock(&g_state.lock);
+
+    /* Global, not per pad: read outside the state lock so the notify module's
+     * own lock is never taken while this one is held. */
+    toasts = dsplus_notify_is_enabled();
 
     size_t len = 0;
 
@@ -528,7 +534,8 @@ static size_t build_state_json(char *out, size_t cap)
                    slots[pad], (unsigned long long)pad_tel[pad].frames);
     }
 
-    len = jadd(out, cap, len, "]}");
+    len = jadd(out, cap, len, "],\"toasts_enabled\":%s}",
+               toasts ? "true" : "false");
 
     return len;
 }
@@ -637,6 +644,40 @@ static void handle_pad(int fd, int blen, const dsplus_req_ctx_t *ctx)
     pthread_mutex_unlock(&g_state.lock);
 
     respond_json(fd, 200, "OK", k_ok_true);
+}
+
+/* POST /api/toasts: the one global UI preference plus a plumbing test.
+ *
+ *   enabled=0|1   apply and persist the TV toast switch
+ *   test=1        fire one toast now, regardless of the switch
+ *
+ * Both may travel in one body, and an empty body simply reports the current
+ * state, so probing the endpoint is always safe. The test bypasses the switch
+ * because its whole purpose is proving that the notification path works; a
+ * silently dropped test would prove nothing.
+ */
+static void handle_toasts(int fd, int blen, const dsplus_req_ctx_t *ctx)
+{
+    char text[16];
+
+    if (body_value(g_body, blen, "enabled", text, sizeof(text)) == 0) {
+        if (strcmp(text, "0") != 0 && strcmp(text, "1") != 0) {
+            log_400(ctx, "enabled must be 0 or 1");
+            respond_text(fd, 400, "Bad Request", "enabled must be 0 or 1\n");
+            return;
+        }
+
+        dsplus_notify_set_enabled(text[0] == '1');
+    }
+
+    if (body_value(g_body, blen, "test", text, sizeof(text)) == 0 &&
+        strcmp(text, "1") == 0)
+        dsplus_notify_test();
+
+    snprintf(g_json, sizeof(g_json), "{\"ok\":true,\"enabled\":%s}",
+             dsplus_notify_is_enabled() ? "true" : "false");
+
+    respond_json(fd, 200, "OK", g_json);
 }
 
 static void handle_save(int fd, int blen, const char *query,
@@ -1017,6 +1058,11 @@ static void handle_client(int fd)
 
     if (is_post && strcmp(target, "/api/pad") == 0) {
         handle_pad(fd, have, &ctx);
+        return;
+    }
+
+    if (is_post && strcmp(target, "/api/toasts") == 0) {
+        handle_toasts(fd, have, &ctx);
         return;
     }
 

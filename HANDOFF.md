@@ -11,8 +11,8 @@ wizard, writes the controller's stick calibration, and (c) forwards live, transf
 through **two persistent `/dev/hid` virtual pads**.
 
 Phase 0 is hardware-confirmed. Everything after it (1000 Hz poll, LEDs, NVS status, adaptive
-triggers, battery/mute, curve preview, chords/turbo/toggle, export/import, two players) is
-code-complete and builds clean but has **not** run on hardware yet.
+triggers, battery/mute, curve preview, chords/turbo/toggle, export/import, two players, v1.1a
+TV toasts) is code-complete and builds clean but has **not** run on hardware yet.
 
 ## Hard rules (do not vary)
 
@@ -31,7 +31,7 @@ code-complete and builds clean but has **not** run on hardware yet.
 ## Paths
 
 - Project: `C:\Users\gotay\Projects\DualSensePlus+` (git repo; power-user engine landed as
-  `23d0214`, two-player pass is the working tree on top of it)
+  `23d0214`; the two-player pass and v1.1a toasts are the working tree on top of it)
 - SDK: `C:\Users\gotay\ps5-payload-sdk` (Windows-native port; `clang version 23.1.7`, target
   `x86_64-sie-ps5`; **no version metadata**, so any release-number claim is unverified)
 - LLVM tools: `C:\ps5llvm\bin` (`llvm-readobj`, `llvm-nm`, `llvm-strip`, `llvm-strings`)
@@ -49,8 +49,8 @@ code-complete and builds clean but has **not** run on hardware yet.
 3. Never pass `crt1.o` (→ `duplicate symbol: __crt_syscall`).
 
 ```
-make            # -> out/dualsenseplus.elf            (372,336 B, zero warnings)
-make strip      # -> out/dualsenseplus.stripped.elf   (214,344 B)
+make            # -> out/dualsenseplus.elf            (382,160 B, zero warnings)
+make strip      # -> out/dualsenseplus.stripped.elf   (214,352 B)
 make clean
 python3 send_payload.py out/dualsenseplus.elf --follow
 ```
@@ -69,16 +69,18 @@ Link line, for reference:
 | --- | --- |
 | `src/main.c` | two-pad runtime: per-pad context, scan/claim, both `pollfd`s, idle frames, calibration dispatch, single-instance guard, clean shutdown |
 | `src/dsplus_log.c` | klog + stdout + `/data` log fan-out, per-line flush |
+| `src/dsplus_notify.c` | TV toasts: `sceKernelSendNotificationRequest()` on one worker thread, bounded 8 x 160 queue, per-pad 250 ms coalescing, `toasts_enabled` in `settings.cfg` |
 | `src/usb_ugen.c` | ugen scan, config-descriptor walk to the HID interface (class 0x03), driver query/detach/claim, interrupt endpoint open, `USB_DO_REQUEST` wrappers; `dsplus_ugen_open_excluding()` skips a node the other player owns |
 | `src/ds5_hid.c` | report 0x01 parse (sticks, buttons, battery), feature 0x20 GET, read-only NVS status query (`0x80`/`0x81`), feature trylock + handle poisoning, Output report `0x02` (lightbar, player LEDs, L2/R2 adaptive triggers); Phase 3B calibration block (`0x82`/`0x83` + the `0x80` unlock/lock pair) |
 | `src/profile.c` | four profile slots under `/data/dualsenseplus/profiles/`, defaults, clamped key=value load/save, `dsplus_profile_format()` (one formatter for files and `GET /api/export`), chords (`remap2_*`), `turbo_*`, `toggle_mask` |
 | `src/transform.c` | per-pad drift baseline, deadzone/outer/centre + six curves, trigger envelope, 18-source remap + chords, turbo, hold-toggle, L3+R3 cycle, Edge Fn+face shortcut; `persist_active` decides who may rewrite `active_profile` |
 | `src/vpad.c` | per-instance `/dev/hid` add/insert/del: every field lives in the caller's `dsplus_vpad_t`, so two pads never share a handle |
-| `src/webui.c` | one pthread HTTP/1.1 server on `0.0.0.0:8899`, per-pad telemetry snapshot, `/api/state`, `/api/pad`, `/api/select`, `/api/save`, `/api/reset`, `/api/export`, `/api/calibrate`, `/api/shutdown` |
+| `src/webui.c` | one pthread HTTP/1.1 server on `0.0.0.0:8899`, per-pad telemetry snapshot, `/api/state`, `/api/pad`, `/api/select`, `/api/save`, `/api/reset`, `/api/export`, `/api/calibrate`, `/api/toasts`, `/api/shutdown` |
 | `include/webui.h` | telemetry struct, `publish_pad`/`sync_pad`/`take_cal`/`cal_done` API, calibration op enum |
 | `include/webui_html.h` | the whole UI (HTML/CSS/JS, 60.1 KB) compiled in as one string, including the P1/P2 switcher |
 | `include/vpad.h` | `dsplus_vpad_t` (fd, handle, active, add_calls, report), `DSPLUS_VPAD_USER_P1/_P2` |
-| `include/dsplus_config.h` | identity, paths, timings, `DSPLUS_MAX_PADS 2`, `DSPLUS_LOG` macro |
+| `include/dsplus_config.h` | identity, paths, timings, `DSPLUS_MAX_PADS 2`, `DSPLUS_SETTINGS_PATH`, `DSPLUS_LOG` macro |
+| `include/dsplus_notify.h` | toast queue/worker API, `DSPLUS_NOTIFY_KEY_NONE`, queue and timing constants |
 | `send_payload.py` | TCP sender; probes 8899 and POSTs `/api/shutdown` before uploading (`--no-stop` skips it), `--follow` streams payload stdout |
 | `README.md` | feature, build/send/log docs, behaviour table, verification status |
 
@@ -109,6 +111,33 @@ Link line, for reference:
    key it always had and appends `"pad"` + `"pads":[...]`. `POST /api/pad` only moves the view.
    Save/reset set `pending_apply_mask` bits for every pad currently running that slot.
 
+## TV toasts (v1.1a)
+
+The PS5 system notification in the top-right corner. `sceKernelSendNotificationRequest()` is a
+blocking call into the shell UI, so it is **never** made from the input loop:
+
+1. **One worker thread** (`src/dsplus_notify.c`, started right after `dsplus_profile_ensure()`
+   and before the web UI) owns every call. Callers only format into a stack buffer, take the
+   mutex, enqueue, signal and unlock.
+2. **Bounded queue** - 8 entries x 160 chars. Full queue drops the *oldest* entry (the newest
+   toast describes what the player just did). Nothing allocates on the input path.
+3. **Coalescing** - a caller passes a key (the pad index); a pending entry for that key younger
+   than 250 ms is rewritten in place instead of queueing a stale slot name behind it. That is
+   what turns L3+R3 held, an Edge Fn+face jump, or a burst of `/api/select` into one toast.
+4. **ABI** - `{ char useless1[45]; char message[3075]; }`, `memset` first, always passed as
+   `(0, &req, sizeof(req), 0)`. Verified against `samples/hello_world/main.c`. (The
+   `samples/notify` JSON API is *not* used.)
+5. **Hooks** - startup (`DualSensePlus+ v1.1 Ready` / `Web UI: port 8899`, only after
+   `dsplus_webui_start()` returned 0), controller connect/disconnect on a real state change
+   only, slot change from `dsplus_transform_apply()`, the loop's web-driven slot branch and
+   `/api/select`, and Phase 3B calibration only for a store, a lock change or a failure.
+6. **Shutdown** - `DualSensePlus+ Stopped` is queued before `dsplus_webui_stop()`;
+   `dsplus_notify_shutdown()` allows a 150 ms flush, then joins. Exit never waits on the shell.
+7. **Switch** - global, persisted as `toasts_enabled=0|1` in `/data/dualsenseplus/settings.cfg`
+   (default 1, missing/unreadable means on; a rewrite preserves any other lines). Exposed as
+   `"toasts_enabled"` in `/api/state`, set by `POST /api/toasts`. Turning it off also empties
+   the queue so no queued toast appears afterwards; `test=1` ignores the switch on purpose.
+
 ## Behaviour implemented
 
 1. **Logging** — every `[DualSensePlus+]` line → klog, stdout (`setvbuf _IOLBF`),
@@ -138,8 +167,9 @@ Link line, for reference:
    each frame; both copy a small struct under the mutex.
 3. **Endpoints** — `GET /` (embedded page), `GET /api/state`, `GET /api/export?slot=`,
    `POST /api/pad` (`pad=0|1`), `POST /api/select` (`slot=`), `POST /api/save` (`slot=` plus
-   the exact `key=value` lines), `POST /api/reset` (`slot=`), `POST /api/calibrate`, and
-   `POST /api/shutdown`. Save/reset reuse `profile.c`'s parser through
+   the exact `key=value` lines), `POST /api/reset` (`slot=`), `POST /api/calibrate`,
+   `POST /api/toasts` (`enabled=0|1`, `test=1`) and `POST /api/shutdown`. Save/reset reuse
+   `profile.c`'s parser through
    `dsplus_profile_apply_text()`; there is no second config format and no JSON parser.
 4. **UI** — one compiled-in document, dark, mobile-first. A **P1/P2 switcher** above the
    profile tabs shows a dot plus model and slot per player (`Disconnected` when its slot has no
@@ -148,7 +178,7 @@ Link line, for reference:
    every 120 ms with inner/outer rings, dim raw dot, bright transformed dot, drift coordinates,
    L2/R2 bars, Edge LB/RB/FnL/FnR, battery, mute, lightbar colour, a live response-curve graph
    per stick, the full tuning form per slot, chord/turbo/toggle controls, Export/Import, the
-   calibration wizard and a Stop button.
+   calibration wizard, a **TV Toasts: ON/OFF** switch with **Test Toast**, and a Stop button.
 5. **Threading rules** — `dsplus_profile_load()` has a `static` scratch buffer, so only the
    input thread ever calls it; the web thread loads all four slots once *before* it starts, and
    save/reset work on stack copies. `publish_pad()` refuses to mirror a pad's profile or slot
@@ -181,6 +211,11 @@ after a Finish even when the store failed.
 7. **Power-user engine** — chords (`remap2_*`, a second destination per source), turbo
    (`turbo_mask`, `turbo_hz`), hold-toggle (`toggle_mask`), all applied after remapping.
    Latch and previous-button word are reset on init, on profile load and on baseline restart.
+   The L2/R2 source bits come from the *tuned* trigger value (`phys_l2/phys_r2 > 0`), so a
+   profile's deadzone/hair sets when remap, turbo and toggle engage; `frame.l2_analog` /
+   `frame.r2_analog` are reconciled last, from the final button word: bit clear → 0, turbo bit →
+   255, physical pull still mapped to its own pad bit → smooth tuned travel, anything else
+   (latch, chord, another button remapped onto the trigger) → 255.
 8. **Export / import** — `GET /api/export` renders a slot through `dsplus_profile_format()`
    (the same function the file saver uses); the UI downloads it, and Import strips any `slot=`
    line and posts the file through `/api/save`.
@@ -241,6 +276,10 @@ after a Finish even when the store failed.
   physical button.
 - Turbo/chord/toggle: confirm on hardware that `turbo_hz` reads as a real rapid fire and that a
   latch never sticks after a slot switch.
+- TV toasts: that a toast composed with the 45-byte `useless1` struct actually renders on 13.60
+  (the layout comes from `samples/hello_world`, not a header), that it draws above a running
+  game, and how long the call really blocks. The worker thread keeps that latency off the input
+  loop either way.
 
 ## Known quirks (benign, investigated)
 
@@ -272,3 +311,7 @@ after a Finish even when the store failed.
    the new value after the next apply.
 8. Stop from the UI Stop button, then send the ELF again and confirm the new copy takes over
    with no "another instance owns the controller" exit.
+9. TV toasts: confirm the ready toast at launch, one toast per real slot change (no burst while
+   L3+R3 is held), turn the switch off and confirm silence, then **Test Toast** and confirm the
+   message appears, and a final `DualSensePlus+ Stopped` on the UI Stop button. `settings.cfg`
+   should read `toasts_enabled=0` after the switch is turned off, and survive a relaunch.

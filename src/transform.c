@@ -390,6 +390,45 @@ static uint32_t build_buttons(const dsplus_profile_t *p,
     return buttons | map_dpad(in->hat);
 }
 
+/* ---- Trigger analog reconciliation --------------------------------------
+ *
+ * A frame carries each trigger twice: a bit in the button word and the 0..255
+ * analog byte the game reads as the pull itself. Turbo works on the bit, so an
+ * OFF half-cycle would otherwise still hand the game a live analog value and
+ * the press would never read as released. Hold-toggle and chords can hold the
+ * bit with no trigger pull behind it, and a profile can move the physical
+ * trigger onto another button. One rule therefore derives the analog byte from
+ * the final button word:
+ *
+ *   bit clear                  -> 0    (turbo OFF half-cycle, remapped away)
+ *   bit held by turbo          -> 255  (every pulse is a full pull)
+ *   bit held, trigger pulled,
+ *   and the profile keeps the
+ *   trigger on its own pad bit -> the tuned pull, travel stays smooth
+ *   anything else (toggle
+ *   latch, chord, another
+ *   button remapped onto it)   -> 255, a digital press
+ */
+static bool trigger_maps_to_self(const dsplus_profile_t *p, int source)
+{
+    return p->remap[source] == source || p->remap2[source] == source;
+}
+
+static uint8_t trigger_analog(const dsplus_profile_t *p, int source,
+                              uint32_t pad_bit, uint32_t buttons, uint8_t phys)
+{
+    if ((buttons & pad_bit) == 0)
+        return 0;
+
+    if (p->turbo_mask & (uint16_t)(1u << source))
+        return 255;
+
+    if (phys > 0 && trigger_maps_to_self(p, source))
+        return phys;
+
+    return 255;
+}
+
 /* ---- Profile cycling --------------------------------------------------- */
 
 uint32_t dsplus_transform_raw_buttons(const dsplus_input_t *in)
@@ -501,6 +540,7 @@ bool dsplus_transform_apply(dsplus_transform_t *t, const dsplus_input_t *in,
     dsplus_pad_frame_t frame;
     int centre_x, centre_y;
     bool profile_changed;
+    uint8_t phys_l2, phys_r2;
 
     memset(&frame, 0, sizeof(frame));
 
@@ -515,14 +555,16 @@ bool dsplus_transform_apply(dsplus_transform_t *t, const dsplus_input_t *in,
     if (!profile_changed)
         profile_changed = update_edge_fn_shortcut(t, in);
 
-    frame.l2_analog = tune_trigger(&t->profile.l2, in->l2);
-    frame.r2_analog = tune_trigger(&t->profile.r2, in->r2);
+    /* Tuned travel first: the L2/R2 source bits come from the same envelope,
+     * so the profile's deadzone and hair trigger decide when a trigger counts
+     * as pressed for remap, chords, turbo and toggle - not the firmware's own
+     * digital switch, which closes before the tuned value leaves zero. */
+    phys_l2 = tune_trigger(&t->profile.l2, in->l2);
+    phys_r2 = tune_trigger(&t->profile.r2, in->r2);
 
-    /* Button remapping reads the same digital state the pad would have
-     * produced, so a hair-trigger profile also sets the L2/R2 bits early. */
     effective = *in;
-    effective.l2_down = in->l2_down || frame.l2_analog > 128;
-    effective.r2_down = in->r2_down || frame.r2_analog > 128;
+    effective.l2_down = phys_l2 > 0;
+    effective.r2_down = phys_r2 > 0;
 
     frame.buttons = build_buttons(&t->profile, &effective);
 
@@ -589,6 +631,14 @@ bool dsplus_transform_apply(dsplus_transform_t *t, const dsplus_input_t *in,
         frame.buttons &= ~(DSPLUS_PAD_L3 | DSPLUS_PAD_R3);
     if (t->fn_mask)
         frame.buttons &= ~t->fn_mask;
+
+    /* The analog bytes must agree with the word the game actually receives,
+     * so they are reconciled last, after turbo, the latches and the shortcut
+     * masks have all had their say. */
+    frame.l2_analog = trigger_analog(&t->profile, DSPLUS_BTN_L2, DSPLUS_PAD_L2,
+                                     frame.buttons, phys_l2);
+    frame.r2_analog = trigger_analog(&t->profile, DSPLUS_BTN_R2, DSPLUS_PAD_R2,
+                                     frame.buttons, phys_r2);
 
     centre_x = (t->profile.ls.auto_drift ? t->rest_lx : DSPLUS_STICK_CENTRE) +
                t->profile.ls.center_x;

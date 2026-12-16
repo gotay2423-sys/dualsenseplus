@@ -41,6 +41,7 @@
 
 #include "ds5_hid.h"
 #include "dsplus_config.h"
+#include "dsplus_notify.h"
 #include "profile.h"
 #include "transform.h"
 #include "usb_ugen.h"
@@ -442,6 +443,19 @@ static void log_profile(const dsplus_pad_ctx_t *p)
                prof->r2.strength);
 }
 
+/* ---- TV toast helper ----------------------------------------------------
+ *
+ * One line the player can read from the couch, keyed by pad so a burst of
+ * slot changes on one controller rewrites the pending toast instead of
+ * queueing a row of outdated names (dsplus_notify.h owns the coalescing).
+ * Never called with a lock held: it only enqueues and returns.
+ */
+static void notify_profile(const dsplus_pad_ctx_t *p, int pad)
+{
+    dsplus_notify_send(pad, "%s [P%d]: Slot %d - %s", DSPLUS_NAME, pad + 1,
+                       p->transform.slot, p->transform.profile.name);
+}
+
 /* ---- Controller output (LEDs + adaptive triggers) ------------------------
  *
  * The player indicator is a five-LED ring and firmware lights 1-4 in the
@@ -694,6 +708,15 @@ static void run_calibration(dsplus_pad_ctx_t *p, int pad, dsplus_cal_op_t op,
 out:
     DSPLUS_LOG("%s cal %s: %s", p->tag, ok ? "ok" : "failed", msg);
 
+    /* Only the outcomes worth a glance from the sofa: a stored calibration,
+     * a lock change, or any failure. The wizard's per-step chatter (begin,
+     * sample) is already in the web UI and does not need a toast each. */
+    if (!ok || op == DSPLUS_CAL_OP_CENTER_FINISH ||
+        op == DSPLUS_CAL_OP_RANGE_FINISH || op == DSPLUS_CAL_OP_NVS_LOCK)
+        dsplus_notify_send(DSPLUS_NOTIFY_KEY_NONE,
+                           "%s [P%d]: cal %s - %s", DSPLUS_NAME, pad + 1,
+                           ok ? "ok" : "failed", msg);
+
     if (nvs_read) {
         tel->nvs_valid = nvs.valid;
         tel->nvs_locked = nvs.locked;
@@ -759,6 +782,9 @@ static int pad_read_once(dsplus_pad_ctx_t *p, int pad)
         dsplus_webui_publish_pad(pad, &p->transform, &p->tel);
         DSPLUS_LOG("%s virtual pad kept registered, reporting neutral input",
                    p->tag);
+        dsplus_notify_send(DSPLUS_NOTIFY_KEY_NONE,
+                           "%s [P%d]: %s disconnected", DSPLUS_NAME, pad + 1,
+                           p->tel.model);
         return -1;
     }
 
@@ -792,8 +818,9 @@ static int pad_read_once(dsplus_pad_ctx_t *p, int pad)
     if (dsplus_transform_apply(&p->transform, &input, now, &frame)) {
         log_profile(p);
         /* L3 + R3 (or the Edge shortcut) changed the profile: light it
-         * immediately instead of on the next frame. */
+         * immediately instead of on the next frame, and say so on the TV. */
         sync_controller_output(&p->usb, &p->transform);
+        notify_profile(p, pad);
     }
 
     submit_frame(p, &frame);
@@ -884,6 +911,9 @@ static void try_connect_pad(dsplus_pad_ctx_t *pads, int pad)
     dsplus_transform_restart_baseline(&p->transform, mono_ms());
 
     DSPLUS_LOG("%s virtual pad reused, no new slot registered", p->tag);
+
+    dsplus_notify_send(DSPLUS_NOTIFY_KEY_NONE, "%s [P%d]: %s connected",
+                       DSPLUS_NAME, pad + 1, p->tel.model);
 }
 
 int main(void)
@@ -944,6 +974,11 @@ int main(void)
         DSPLUS_LOG("profiles: %s unusable, running on built-in defaults",
                    DSPLUS_PROFILE_DIR);
 
+    /* Toasts come up before anything can want one: the settings file lives in
+     * the data dir the call above just created. A failure only costs the TV
+     * notifications, so it is logged and otherwise ignored. */
+    dsplus_notify_init();
+
     dsplus_transform_load_profile(&p1->transform, dsplus_profile_active_load());
     dsplus_transform_load_profile(&p2->transform, 0);
     log_profile(p1);
@@ -955,6 +990,13 @@ int main(void)
     if (dsplus_webui_start() == 0) {
         dsplus_webui_publish_pad(0, &p1->transform, &p1->tel);
         dsplus_webui_publish_pad(1, &p2->transform, &p2->tel);
+
+        /* The one toast that says "the payload is up and reachable" - sent
+         * only once the server thread owns the port, so the address it prints
+         * is already answering. */
+        dsplus_notify_send(DSPLUS_NOTIFY_KEY_NONE,
+                           "%s v1.1 Ready\nWeb UI: port %d", DSPLUS_NAME,
+                           (int)DSPLUS_WEBUI_PORT);
     } else {
         DSPLUS_LOG("webui: not started, tuning stays file-only");
     }
@@ -1005,6 +1047,13 @@ int main(void)
             if (p->transform.slot != prev_slot ||
                 memcmp(&before, &p->transform.profile, sizeof(before)) != 0)
                 sync_controller_output(&p->usb, &p->transform);
+
+            /* POST /api/select is the third way to change slot (besides
+             * L3 + R3 and the Edge shortcut), so it toasts the same way. An
+             * edited profile on the current slot is not a switch and stays
+             * silent. */
+            if (p->transform.slot != prev_slot)
+                notify_profile(p, i);
         }
 
         /* One queued hardware calibration step (Phase 3B), run on the pad it
@@ -1082,12 +1131,19 @@ int main(void)
                (unsigned long long)p1->frames,
                (unsigned long long)p2->frames);
 
+    dsplus_notify_send(DSPLUS_NOTIFY_KEY_NONE, "%s Stopped", DSPLUS_NAME);
+
     dsplus_webui_stop();
     dsplus_vpad_close(&p1->vpad);
     dsplus_vpad_close(&p2->vpad);
     dsplus_ugen_close(&p1->usb);
     dsplus_ugen_close(&p2->usb);
     clear_pid_file();
+
+    /* Last thing that can take time: drain the queue (one "Stopped" at most)
+     * within its own 150 ms window, then join. Exit never waits on the
+     * notification service beyond that. */
+    dsplus_notify_shutdown();
 
     DSPLUS_LOG("%s stopped", DSPLUS_NAME);
     dsplus_log_close();
