@@ -72,6 +72,37 @@ static char g_req[DSPLUS_WEBUI_REQ_MAX];
 static char g_body[DSPLUS_WEBUI_BODY_MAX];
 static char g_json[DSPLUS_WEBUI_JSON_MAX];
 
+/* One refused request gets exactly one diagnostic line, with the numbers that
+ * decide whether the body actually survived the trip. */
+typedef struct {
+    const char *method;
+    const char *target;
+    int         content_length;
+    int         body_bytes;
+} dsplus_req_ctx_t;
+
+static void log_400(const dsplus_req_ctx_t *ctx, const char *why)
+{
+    char snip[81];
+    int n = ctx->body_bytes;
+
+    if (n < 0)
+        n = 0;
+    if (n > 80)
+        n = 80;
+
+    for (int i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)g_body[i];
+        snip[i] = (c >= 0x20 && c < 0x7F) ? (char)c : '.';
+    }
+    snip[n] = '\0';
+
+    DSPLUS_LOG("webui 400 %s %s content_length=%d body_bytes_read=%d body=\"%s\" (%s)",
+               (ctx->method && *ctx->method) ? ctx->method : "-",
+               (ctx->target && *ctx->target) ? ctx->target : "-",
+               ctx->content_length, ctx->body_bytes, snip, why);
+}
+
 /* ---- Small text helpers ------------------------------------------------- */
 
 static size_t jadd(char *buf, size_t cap, size_t len, const char *fmt, ...)
@@ -174,6 +205,9 @@ static void respond_text(int fd, int code, const char *status, const char *text)
 
 /* ---- Request parsing ---------------------------------------------------- */
 
+/* Reads one decimal header value. A header can only begin at the start of a
+ * line, so the scan must step from line to line; skipping two bytes at a time
+ * lands mid-header and misses Content-Length depending on header order. */
 static int header_int(const char *req, int header_end, const char *name)
 {
     size_t nlen = strlen(name);
@@ -183,15 +217,24 @@ static int header_int(const char *req, int header_end, const char *name)
         p += 2;
         if ((int)(p - req) >= header_end)
             break;
-        if (strncasecmp(p, name, nlen) == 0)
-            return (int)strtol(p + nlen, NULL, 10);
+
+        if (strncasecmp(p, name, nlen) == 0) {
+            const char *v = p + nlen;
+
+            while (*v == ' ' || *v == '\t')
+                v++;
+            return (int)strtol(v, NULL, 10);
+        }
+
+        p = strstr(p, "\r\n");
     }
 
     return 0;
 }
 
 /* key=value lookup over a request body, used for the one-field endpoints.
- * Values are trimmed of CR/LF/space so a browser's line endings never matter. */
+ * Lines end at CR, LF or CRLF, and both ends of every value are trimmed, so a
+ * browser's line endings never change what is parsed. */
 static int body_value(const char *body, int blen, const char *key,
                       char *out, size_t cap)
 {
@@ -200,15 +243,22 @@ static int body_value(const char *body, int blen, const char *key,
     const char *end = body + blen;
 
     while (p < end) {
-        const char *eol = memchr(p, '\n', (size_t)(end - p));
-        const char *stop = eol ? eol : end;
+        while (p < end && (*p == '\r' || *p == '\n'))
+            p++;
+        if (p >= end)
+            break;
 
-        if ((size_t)(stop - p) > klen && strncasecmp(p, key, klen) == 0 &&
+        const char *eol = p;
+        while (eol < end && *eol != '\r' && *eol != '\n')
+            eol++;
+
+        if ((size_t)(eol - p) > klen && strncasecmp(p, key, klen) == 0 &&
             p[klen] == '=') {
             const char *v = p + klen + 1;
-            size_t vlen = (size_t)(stop - v);
+            size_t vlen = (size_t)(eol - v);
 
-            while (vlen > 0 && (v[vlen - 1] == '\r' || v[vlen - 1] == ' '))
+            while (vlen > 0 && (v[vlen - 1] == '\r' || v[vlen - 1] == ' ' ||
+                                v[vlen - 1] == '\t'))
                 vlen--;
             while (vlen > 0 && (*v == ' ' || *v == '\t')) {
                 v++;
@@ -222,27 +272,67 @@ static int body_value(const char *body, int blen, const char *key,
             return 0;
         }
 
-        if (!eol)
-            break;
-        p = eol + 1;
+        p = eol;
     }
 
     return -1;
 }
 
-static int body_slot(const char *body, int blen, int *slot)
+static int parse_slot_value(const char *val, int *slot)
 {
-    char val[16];
+    char *end = NULL;
+    long v;
 
-    if (body_value(body, blen, "slot", val, sizeof(val)) != 0)
+    if (!val || !*val)
         return -1;
 
-    long v = strtol(val, NULL, 10);
+    v = strtol(val, &end, 10);
+    if (end == val || *end != '\0')
+        return -1;
     if (v < 0 || v >= DSPLUS_PROFILE_SLOTS)
         return -1;
 
     *slot = (int)v;
     return 0;
+}
+
+/* ?slot=N in the request path, used when the body does not carry one. */
+static int query_slot(const char *query, int *slot)
+{
+    const char *p = query;
+
+    while (p && *p) {
+        if (strncasecmp(p, "slot=", 5) == 0) {
+            char val[16];
+            size_t n = 0;
+
+            while (p[5 + n] && p[5 + n] != '&' && n + 1 < sizeof(val)) {
+                val[n] = p[5 + n];
+                n++;
+            }
+            val[n] = '\0';
+            return parse_slot_value(val, slot);
+        }
+
+        p = strchr(p, '&');
+        if (p)
+            p++;
+    }
+
+    return -1;
+}
+
+/* Body first, query string as the fallback: a POST whose body never made it
+ * through still switches the right slot instead of failing the whole action. */
+static int body_slot(const char *body, int blen, const char *query, int *slot)
+{
+    char val[16];
+
+    if (body_value(body, blen, "slot", val, sizeof(val)) == 0 &&
+        parse_slot_value(val, slot) == 0)
+        return 0;
+
+    return query_slot(query, slot);
 }
 
 /* ---- State document ----------------------------------------------------- */
@@ -355,11 +445,13 @@ static void handle_state(int fd)
     respond(fd, 200, "OK", "application/json", g_json, len);
 }
 
-static void handle_select(int fd, int blen)
+static void handle_select(int fd, int blen, const char *query,
+                          const dsplus_req_ctx_t *ctx)
 {
     int slot;
 
-    if (body_slot(g_body, blen, &slot) != 0) {
+    if (body_slot(g_body, blen, query, &slot) != 0) {
+        log_400(ctx, "slot must be 0..3");
         respond_text(fd, 400, "Bad Request", "slot must be 0..3\n");
         return;
     }
@@ -377,11 +469,13 @@ static void handle_select(int fd, int blen)
     respond_json(fd, 200, "OK", k_ok_true);
 }
 
-static void handle_save(int fd, int blen)
+static void handle_save(int fd, int blen, const char *query,
+                        const dsplus_req_ctx_t *ctx)
 {
     int slot;
 
-    if (body_slot(g_body, blen, &slot) != 0) {
+    if (body_slot(g_body, blen, query, &slot) != 0) {
+        log_400(ctx, "slot must be 0..3");
         respond_text(fd, 400, "Bad Request", "slot must be 0..3\n");
         return;
     }
@@ -393,6 +487,7 @@ static void handle_save(int fd, int blen)
     pthread_mutex_unlock(&g_state.lock);
 
     if (dsplus_profile_apply_text(&p, g_body, (size_t)blen) != 0) {
+        log_400(ctx, "empty body");
         respond_text(fd, 400, "Bad Request", "empty body\n");
         return;
     }
@@ -415,11 +510,13 @@ static void handle_save(int fd, int blen)
     respond_json(fd, 200, "OK", k_ok_true);
 }
 
-static void handle_reset(int fd, int blen)
+static void handle_reset(int fd, int blen, const char *query,
+                         const dsplus_req_ctx_t *ctx)
 {
     int slot;
 
-    if (body_slot(g_body, blen, &slot) != 0) {
+    if (body_slot(g_body, blen, query, &slot) != 0) {
+        log_400(ctx, "slot must be 0..3");
         respond_text(fd, 400, "Bad Request", "slot must be 0..3\n");
         return;
     }
@@ -489,8 +586,11 @@ static void handle_client(int fd)
     }
 
     if (header_end < 0) {
-        if (used > 0)
+        if (used > 0) {
+            dsplus_req_ctx_t ctx = { "-", "-", 0, 0 };
+            log_400(&ctx, "malformed request");
             respond_text(fd, 400, "Bad Request", "malformed request\n");
+        }
         return;
     }
 
@@ -501,18 +601,26 @@ static void handle_client(int fd)
     target[0] = '\0';
 
     if (sscanf(g_req, "%7s %191s", method, target) != 2) {
+        dsplus_req_ctx_t ctx = { method, target, 0, 0 };
+        log_400(&ctx, "malformed request line");
         respond_text(fd, 400, "Bad Request", "malformed request line\n");
         return;
     }
 
+    /* `?slot=N` is a fallback for the body: split the target here and keep the
+     * query string pointed at the first parameter. */
     char *query = strchr(target, '?');
     if (query)
-        *query = '\0';
+        *query++ = '\0';
+
+    const char *qs = query ? query : "";
 
     int need = header_int(g_req, header_end, "content-length:");
     if (need < 0)
         need = 0;
     if (need > DSPLUS_WEBUI_BODY_MAX - 1) {
+        dsplus_req_ctx_t ctx = { method, target, need, 0 };
+        log_400(&ctx, "body too large");
         respond_text(fd, 413, "Payload Too Large", "body too large\n");
         return;
     }
@@ -540,7 +648,10 @@ static void handle_client(int fd)
         have += (int)n;
     }
 
+    dsplus_req_ctx_t ctx = { method, target, need, have };
+
     if (have < need) {
+        log_400(&ctx, "incomplete body");
         respond_text(fd, 400, "Bad Request", "incomplete body\n");
         return;
     }
@@ -563,17 +674,17 @@ static void handle_client(int fd)
     }
 
     if (is_post && strcmp(target, "/api/select") == 0) {
-        handle_select(fd, have);
+        handle_select(fd, have, qs, &ctx);
         return;
     }
 
     if (is_post && strcmp(target, "/api/save") == 0) {
-        handle_save(fd, have);
+        handle_save(fd, have, qs, &ctx);
         return;
     }
 
     if (is_post && strcmp(target, "/api/reset") == 0) {
-        handle_reset(fd, have);
+        handle_reset(fd, have, qs, &ctx);
         return;
     }
 
