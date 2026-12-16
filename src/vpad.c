@@ -14,9 +14,152 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
 #include <unistd.h>
+
+/* ---- SceUserService -----------------------------------------------------
+ *
+ * The payload SDK ships libSceUserService.so but no header for it, so the four
+ * prototypes are declared here with the signatures the SDK sample
+ * (samples/browser/main.c) uses for Initialize and AnyController matches for
+ * the getters. -lSceUserService is the link flag.
+ */
+extern int sceUserServiceInitialize(void *param);
+extern int sceUserServiceGetForegroundUser(int32_t *userId);
+extern int sceUserServiceGetInitialUser(int32_t *userId);
+extern int sceUserServiceGetLoginUserIdList(dsplus_login_user_list_t *list);
+
+/* SCE_USER_SERVICE_ERROR_ALREADY_INITIALIZED: success for our purposes. */
+#define USER_SERVICE_ALREADY_INITIALIZED 0x80960003
+
+/* The PS5 uses -1 (0xFFFFFFFF) for "no user"; 0 is not a real account either. */
+static bool user_id_valid(int32_t uid)
+{
+    return uid > 0;
+}
+
+/* Library init runs once, lazy, from whichever thread resolves first. The
+ * input loop is single threaded, so a plain flag is enough here. */
+static bool g_user_service_ready;
+static bool g_user_service_tried;
+
+static void user_service_init_once(void)
+{
+    if (g_user_service_tried)
+        return;
+    g_user_service_tried = true;
+
+    int rc = sceUserServiceInitialize(NULL);
+    if (rc == 0 || (uint32_t)rc == USER_SERVICE_ALREADY_INITIALIZED) {
+        g_user_service_ready = true;
+        DSPLUS_LOG("SceUserService ready (init 0x%08X)", (unsigned)rc);
+    } else {
+        DSPLUS_LOG("SceUserService unavailable (init 0x%08X), using fallback "
+                   "user ids", (unsigned)rc);
+    }
+}
+
+/* /data/dualsenseplus/bind_user: one user id, hex (0x...) or decimal. Only
+ * player 1 consults it. Returns 0 and fills *uid when a usable value is there. */
+static int read_bind_override(uint32_t *uid)
+{
+    char buf[48];
+    int fd = open(DSPLUS_BIND_PATH, O_RDONLY);
+
+    if (fd < 0)
+        return -1;
+
+    ssize_t n = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    if (n <= 0)
+        return -1;
+
+    buf[n] = '\0';
+
+    char *end = NULL;
+    unsigned long v = strtoul(buf, &end, 0);
+
+    /* An FTP upload normally ends with a newline, so trailing whitespace is
+     * fine; anything else is an editing mistake and the file is ignored
+     * rather than bound to a quietly different user. The 32-bit checks keep a
+     * 64-bit parse (and the 0xFFFFFFFF "no user" sentinel) from slipping
+     * through. */
+    while (*end == ' ' || *end == '\t' || *end == '\r' || *end == '\n')
+        end++;
+
+    if (end == buf || *end != '\0' || v == 0 || v > 0xFFFFFFFFul)
+        return -1;
+    if ((uint32_t)v == 0xFFFFFFFFu)
+        return -1;
+
+    *uid = (uint32_t)v;
+    return 0;
+}
+
+uint32_t dsplus_vpad_resolve_user(int pad_index, uint32_t exclude_user,
+                                  const char **source_out)
+{
+    const char *source = "fallback";
+    uint32_t uid = (pad_index == 0) ? DSPLUS_VPAD_USER_P1 : DSPLUS_VPAD_USER_P2;
+
+    user_service_init_once();
+
+    if (pad_index == 0) {
+        uint32_t override_id = 0;
+
+        if (read_bind_override(&override_id) == 0) {
+            DSPLUS_LOG("bind override %s -> user 0x%08X (%u)", DSPLUS_BIND_PATH,
+                       (unsigned)override_id, (unsigned)override_id);
+            source = "override";
+            uid = override_id;
+            goto out;
+        }
+
+        if (g_user_service_ready) {
+            int32_t got = -1;
+
+            if (sceUserServiceGetForegroundUser(&got) == 0 && user_id_valid(got)) {
+                source = "foreground";
+                uid = (uint32_t)got;
+                goto out;
+            }
+
+            got = -1;
+            if (sceUserServiceGetInitialUser(&got) == 0 && user_id_valid(got)) {
+                source = "initial";
+                uid = (uint32_t)got;
+                goto out;
+            }
+        }
+    } else if (g_user_service_ready) {
+        dsplus_login_user_list_t list;
+
+        memset(&list, 0, sizeof(list));
+        if (sceUserServiceGetLoginUserIdList(&list) == 0) {
+            for (int i = 0; i < 4; i++) {
+                int32_t got = list.userId[i];
+
+                if (!user_id_valid(got))
+                    continue;
+                if (exclude_user && (uint32_t)got == exclude_user)
+                    continue;
+
+                source = "login_list";
+                uid = (uint32_t)got;
+                goto out;
+            }
+        }
+    }
+
+out:
+    if (source_out)
+        *source_out = source;
+
+    return uid;
+}
 
 void dsplus_vpad_init(dsplus_vpad_t *vp)
 {
@@ -28,6 +171,7 @@ void dsplus_vpad_init(dsplus_vpad_t *vp)
     vp->handle = -1;
     vp->active = false;
     vp->add_calls = 0;
+    vp->bound_user = 0;
 }
 
 int dsplus_vpad_open(dsplus_vpad_t *vp)
@@ -90,6 +234,7 @@ int dsplus_vpad_create(dsplus_vpad_t *vp, uint32_t user_id)
 
     vp->handle = handle;
     vp->active = true;
+    vp->bound_user = user_id;
 
     memset(&vp->report, 0, sizeof(vp->report));
     vp->report.left_stick_x  = 128;
@@ -99,10 +244,11 @@ int dsplus_vpad_create(dsplus_vpad_t *vp, uint32_t user_id)
     vp->report.active        = 1;
     vp->report.orient_w      = 1.0f;
 
-    DSPLUS_LOG("HID_ADD_DEVICE ok: add #%d handle=%d user=%u proto=%u class=%u desc=%d bytes",
+    DSPLUS_LOG("HID_ADD_DEVICE ok: add #%d handle=%d user_id=0x%08X (%u) "
+               "proto=%u class=%u desc=%d bytes",
                vp->add_calls, (int)vp->handle, (unsigned)user_id,
-               (unsigned)DSPLUS_VDEV_PROTO, (unsigned)DSPLUS_VDEV_CLASS_PAD,
-               DSPLUS_VDEV_DESC_SIZE);
+               (unsigned)user_id, (unsigned)DSPLUS_VDEV_PROTO,
+               (unsigned)DSPLUS_VDEV_CLASS_PAD, DSPLUS_VDEV_DESC_SIZE);
     return 0;
 }
 

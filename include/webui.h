@@ -93,6 +93,12 @@ typedef struct {
     bool     nvs_locked;
     uint32_t nvs_raw;
 
+    /* Which PS5 user this pad's /dev/hid device is registered under, and the
+     * kernel handle it got back. handle is -1 while the pad is not registered,
+     * so the UI can tell "bound but gone" from "bound and live". */
+    uint32_t vpad_user;
+    int32_t  vpad_handle;
+
     /* Phase 3B hardware calibration status. cal_busy is true from the moment
      * the input loop picks a request up until dsplus_webui_cal_done(). */
     bool     cal_busy;
@@ -143,5 +149,11 @@ int dsplus_webui_take_cal(dsplus_cal_op_t *op_out, bool *permanent_out);
  * status read happened. Called from the input loop only. */
 void dsplus_webui_cal_done(int pad, bool ok, const char *stage, const char *msg,
                            const dsplus_nvs_status_t *nvs_opt);
+
+/* Atomically pop the pads queued by POST /api/rebind and return them as a bit
+ * mask (bit 0 = P1, bit 1 = P2); 0 when nothing is pending. The input loop
+ * owns the /dev/hid devices, so the HTTP thread only ever sets the bits and
+ * this call is the hand-off. */
+uint32_t dsplus_webui_take_rebind_mask(void);
 
 #endif /* DSPLUS_WEBUI_H */

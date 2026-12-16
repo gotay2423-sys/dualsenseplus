@@ -49,8 +49,8 @@ TV toasts) is code-complete and builds clean but has **not** run on hardware yet
 3. Never pass `crt1.o` (→ `duplicate symbol: __crt_syscall`).
 
 ```
-make            # -> out/dualsenseplus.elf            (382,160 B, zero warnings)
-make strip      # -> out/dualsenseplus.stripped.elf   (214,352 B)
+make            # -> out/dualsenseplus.elf            (418,784 B, zero warnings)
+make strip      # -> out/dualsenseplus.stripped.elf   (247,120 B)
 make clean
 python3 send_payload.py out/dualsenseplus.elf --follow
 ```
@@ -61,24 +61,24 @@ reference build of `samples/hello_world`.
 Link line, for reference:
 `-target x86_64-sie-ps5 -isysroot $S -isystem $S/target/include -L $S/target/lib
 -fno-stack-protector -fno-plt -femulated-tls -lc -lkernel_web ... -O2 -g -Wall -Wextra
--Wno-unused-parameter -lSceLibcInternal -lSceNet`
+-Wno-unused-parameter -lSceLibcInternal -lSceNet -lSceUserService`
 
 ## Files
 
 | Path | Role |
 | --- | --- |
 | `src/main.c` | two-pad runtime: per-pad context, scan/claim, both `pollfd`s, idle frames, calibration dispatch, single-instance guard, clean shutdown |
-| `src/dsplus_log.c` | klog + stdout + `/data` log fan-out, per-line flush |
+| `src/dsplus_log.c` | klog + stdout + `/data` log fan-out, per-line flush, hard **2 MB** file cap per launch (then klog/stdout only) |
 | `src/dsplus_notify.c` | TV toasts: `sceKernelSendNotificationRequest()` on one worker thread, bounded 8 x 160 queue, per-pad 250 ms coalescing, `toasts_enabled` in `settings.cfg` |
 | `src/usb_ugen.c` | ugen scan, config-descriptor walk to the HID interface (class 0x03), driver query/detach/claim, interrupt endpoint open, `USB_DO_REQUEST` wrappers; `dsplus_ugen_open_excluding()` skips a node the other player owns |
 | `src/ds5_hid.c` | report 0x01 parse (sticks, buttons, battery), feature 0x20 GET, read-only NVS status query (`0x80`/`0x81`), feature trylock + handle poisoning, Output report `0x02` (lightbar, player LEDs, L2/R2 adaptive triggers); Phase 3B calibration block (`0x82`/`0x83` + the `0x80` unlock/lock pair) |
 | `src/profile.c` | four profile slots under `/data/dualsenseplus/profiles/`, defaults, clamped key=value load/save, `dsplus_profile_format()` (one formatter for files and `GET /api/export`), chords (`remap2_*`), `turbo_*`, `toggle_mask` |
 | `src/transform.c` | per-pad drift baseline, deadzone/outer/centre + six curves, trigger envelope, 18-source remap + chords, turbo, hold-toggle, L3+R3 cycle, Edge Fn+face shortcut; `persist_active` decides who may rewrite `active_profile` |
-| `src/vpad.c` | per-instance `/dev/hid` add/insert/del: every field lives in the caller's `dsplus_vpad_t`, so two pads never share a handle |
-| `src/webui.c` | one pthread HTTP/1.1 server on `0.0.0.0:8899`, per-pad telemetry snapshot, `/api/state`, `/api/pad`, `/api/select`, `/api/save`, `/api/reset`, `/api/export`, `/api/calibrate`, `/api/toasts`, `/api/shutdown` |
-| `include/webui.h` | telemetry struct, `publish_pad`/`sync_pad`/`take_cal`/`cal_done` API, calibration op enum |
-| `include/webui_html.h` | the whole UI (HTML/CSS/JS, 60.1 KB) compiled in as one string, including the P1/P2 switcher |
-| `include/vpad.h` | `dsplus_vpad_t` (fd, handle, active, add_calls, report), `DSPLUS_VPAD_USER_P1/_P2` |
+| `src/vpad.c` | per-instance `/dev/hid` add/insert/del: every field lives in the caller's `dsplus_vpad_t`, so two pads never share a handle; `dsplus_vpad_resolve_user()` binds each pad through SceUserService (v1.1c) |
+| `src/webui.c` | one pthread HTTP/1.1 server on `0.0.0.0:8899`, per-pad telemetry snapshot, `/api/state`, `/api/pad`, `/api/rebind`, `/api/select`, `/api/save`, `/api/reset`, `/api/export`, `/api/calibrate`, `/api/toasts`, `/api/shutdown` |
+| `include/webui.h` | telemetry struct, `publish_pad`/`sync_pad`/`take_cal`/`cal_done`/`take_rebind_mask` API, calibration op enum |
+| `include/webui_html.h` | the whole UI (HTML/CSS/JS, 83.5 KB) compiled in as one string, including the P1/P2 switcher and the Rebind Pad card |
+| `include/vpad.h` | `dsplus_vpad_t` (fd, handle, active, add_calls, bound_user, report), `dsplus_login_user_list_t`, `DSPLUS_VPAD_USER_P1/_P2`, `dsplus_vpad_resolve_user()` |
 | `include/dsplus_config.h` | identity, paths, timings, `DSPLUS_MAX_PADS 2`, `DSPLUS_SETTINGS_PATH`, `DSPLUS_LOG` macro |
 | `include/dsplus_notify.h` | toast queue/worker API, `DSPLUS_NOTIFY_KEY_NONE`, queue and timing constants |
 | `send_payload.py` | TCP sender; probes 8899 and POSTs `/api/shutdown` before uploading (`--no-stop` skips it), `--follow` streams payload stdout |
@@ -93,9 +93,9 @@ Link line, for reference:
    of these now; nothing about pad 1 can touch pad 0.
 2. **Virtual pads.** Player 1 calls `dsplus_vpad_open()` at start-up and `vpad_provision()`
    registers it immediately. Player 2's `vpad_provision()` runs on its first connect: open
-   `/dev/hid`, `HID_ADD_DEVICE` with user id **2**, and from then on the slot persists across
-   unplugs. `submit_frame()` is per pad and only re-registers that pad after
-   `DSPLUS_VPAD_MAX_FAILURES` consecutive failures.
+   `/dev/hid`, `HID_ADD_DEVICE` under a user id from `dsplus_vpad_resolve_user()` (v1.1c, not a
+   constant), and from then on the slot persists across unplugs. `submit_frame()` is per pad and
+   only re-registers that pad after `DSPLUS_VPAD_MAX_FAILURES` consecutive failures.
 3. **Scan.** `try_connect_pad(pads, i)` calls `dsplus_ugen_open_excluding(&p->usb,
    <other connected pad's usb.name>)`. The excluded node is `continue`d **before** the
    prev-reject check, so it is never marked rejected and stays a candidate for its owner.
@@ -138,11 +138,56 @@ blocking call into the shell UI, so it is **never** made from the input loop:
    `"toasts_enabled"` in `/api/state`, set by `POST /api/toasts`. Turning it off also empties
    the queue so no queued toast appears afterwards; `test=1` ignores the switch on purpose.
 
+## User binding (v1.1c)
+
+The owning user id is resolved at registration time through SceUserService instead of being a
+constant. `libSceUserService.so` ships in `target/lib` but has **no header** in
+`target/include`, so `src/vpad.c` declares the five prototypes locally - the same approach
+`samples/browser/main.c` uses for `sceUserServiceInitialize(void*)`:
+
+```c
+extern int sceUserServiceInitialize(void *param);
+extern int sceUserServiceGetForegroundUser(int32_t *userId);
+extern int sceUserServiceGetInitialUser(int32_t *userId);
+extern int sceUserServiceGetLoginUserIdList(dsplus_login_user_list_t *list);
+```
+
+`dsplus_login_user_list_t` is `{ int32_t userId[4]; }`. Link flag `-lSceUserService`, taken
+from `samples/browser/Makefile`. All five symbols were confirmed exported with
+`llvm-nm --dynamic`.
+
+| Order | Probe | `source` |
+| --- | --- | --- |
+| 0 (P1 only) | `/data/dualsenseplus/bind_user`, hex `0x...` or decimal, trailing newline ok | `override` |
+| 1 (P1) | `sceUserServiceGetForegroundUser()` | `foreground` |
+| 2 (P1) | `sceUserServiceGetInitialUser()` | `initial` |
+| 1 (P2) | `sceUserServiceGetLoginUserIdList()`, first valid id != P1's | `login_list` |
+| last | `DSPLUS_VPAD_USER_P1` (1) / `DSPLUS_VPAD_USER_P2` (2) | `fallback` |
+
+1. **Init once, lazily.** `sceUserServiceInitialize(NULL)` runs on the first resolve; return
+   `0` or `0x80960003` (already initialized) means usable. A failure logs once and every later
+   resolve goes straight to the fallback ids.
+2. **Validity.** `<= 0` / `-1` / `0xFFFFFFFF` are "no user" and never bind; the override file
+   is ignored entirely when it holds anything but one number plus whitespace.
+3. **Two pads, two users.** P2 excludes P1's id so the two virtual pads never collapse into one
+   account. `bound_user` is stored on `dsplus_vpad_t`, and `HID_ADD_DEVICE` logs it in hex and
+   decimal.
+4. **Rebind.** `POST /api/rebind` (optional `pad=0|1`, default the viewed pad) only sets a bit;
+   `dsplus_webui_take_rebind_mask()` is drained by the **input loop**, which does
+   destroy -> resolve -> create -> neutral frame -> publish telemetry -> toast
+   (`DualSensePlus+ [P1] Rebound (0x10000000)`). The HTTP thread never touches `/dev/hid`.
+   A second click while a bit is still pending is coalesced, not queued twice.
+5. **`/api/state`** carries `vpad_user` and `vpad_handle` both top-level (viewed pad) and in
+   every `pads[]` entry. The page renders them in **Profile & System -> Pad binding** as
+   `Bound User: 0x10000000` / `handle 0`; `handle -1` reads "not registered".
+
 ## Behaviour implemented
 
 1. **Logging** — every `[DualSensePlus+]` line → klog, stdout (`setvbuf _IOLBF`),
-   `/data/dualsenseplus/dsplus.log` (mkdir 0777, truncate per launch, flush per line). Lines
-   that belong to a controller carry a `p1 `/`p2 ` prefix, including the drift-baseline line.
+   `/data/dualsenseplus/dsplus.log` (mkdir 0777, truncate per launch, flush per line, hard 2 MB
+   cap per launch: one final `log file cap (2 MB) reached` line, close, then klog/stdout only).
+   Lines that belong to a controller carry a `p1 `/`p2 ` prefix, including the drift-baseline
+   line.
 2. **Profiles** — four `key=value` slots created on boot, `active_profile` remembers player 1's
    last slot; load clamps every value so a hand edit cannot wedge the engine.
 3. **Cycle** — hold **L3 + R3 for 1 s** on a pad to advance that pad's slot and log
@@ -165,8 +210,9 @@ blocking call into the shell UI, so it is **never** made from the input loop:
 2. **Isolation** — the USB → transform → `/dev/hid` loop never touches a socket. It calls
    `dsplus_webui_sync_pad()` at the top of each pass and `dsplus_webui_publish_pad()` after
    each frame; both copy a small struct under the mutex.
-3. **Endpoints** — `GET /` (embedded page), `GET /api/state`, `GET /api/export?slot=`,
-   `POST /api/pad` (`pad=0|1`), `POST /api/select` (`slot=`), `POST /api/save` (`slot=` plus
+3. **Endpoints** - `GET /` (embedded page), `GET /api/state`, `GET /api/export?slot=`,
+   `POST /api/pad` (`pad=0|1`), `POST /api/rebind` (`pad=0|1` optional), `POST /api/select`
+   (`slot=`), `POST /api/save` (`slot=` plus
    the exact `key=value` lines), `POST /api/reset` (`slot=`), `POST /api/calibrate`,
    `POST /api/toasts` (`enabled=0|1`, `test=1`) and `POST /api/shutdown`. Save/reset reuse
    `profile.c`'s parser through
@@ -178,7 +224,8 @@ blocking call into the shell UI, so it is **never** made from the input loop:
    every 120 ms with inner/outer rings, dim raw dot, bright transformed dot, drift coordinates,
    L2/R2 bars, Edge LB/RB/FnL/FnR, battery, mute, lightbar colour, a live response-curve graph
    per stick, the full tuning form per slot, chord/turbo/toggle controls, Export/Import, the
-   calibration wizard, a **TV Toasts: ON/OFF** switch with **Test Toast**, and a Stop button.
+   calibration wizard, a **TV Toasts: ON/OFF** switch with **Test Toast**, a **Rebind Pad** card
+   with a live `Bound User: 0x...` / `handle N` readout, and a Stop button.
 5. **Threading rules** — `dsplus_profile_load()` has a `static` scratch buffer, so only the
    input thread ever calls it; the web thread loads all four slots once *before* it starts, and
    save/reset work on stack copies. `publish_pad()` refuses to mirror a pad's profile or slot
@@ -280,6 +327,11 @@ after a Finish even when the store failed.
   (the layout comes from `samples/hello_world`, not a header), that it draws above a running
   game, and how long the call really blocks. The worker thread keeps that latency off the input
   loop either way.
+- SceUserService (v1.1c): that `sceUserServiceGetForegroundUser()` / `GetInitialUser()` return the
+  id the console actually assigns controllers to on 13.60 (expected shape `0x10000000 + slot`),
+  that a P2 pad bound to the second logged-in user is accepted next to P1, and that the local
+  prototypes match the ABI - no SceUserService header ships with the SDK. If the ids come back
+  wrong, `/data/dualsenseplus/bind_user` pins P1 without a rebuild.
 
 ## Known quirks (benign, investigated)
 
@@ -295,9 +347,11 @@ after a Finish even when the store failed.
 ## Where to start next
 
 1. Flash `out/dualsenseplus.elf` with `send_payload.py --follow`, confirm the two `p1`/`p2`
-   profile lines and the `p1 virtual pad registered (user 1, handle 0)` line.
+   profile lines, the `p1 resolved user_id=0x... (N) source=...` line and the
+   `p1 virtual pad registered (user_id=0x... (N), handle 0)` line.
 2. Plug one controller: confirm the `p1` banner, `feature 0x20`, and `p1 measured input rate`.
-   Plug a second: confirm `p2 virtual pad registered (user 2, ...)` and that `p1` keeps running.
+   Plug a second: confirm `p2 resolved user_id=0x... source=login_list` (a different id than P1)
+   and `p2 virtual pad registered`, and that `p1` keeps running.
 3. Open `http://<payload-host>:8899/`, switch to **P2** in the pad bar, and confirm the page
    shows that controller's telemetry and slot while P1 keeps playing.
 4. Pull P2's cable: confirm P2 goes `Disconnected` in the UI, its pad stays registered and
@@ -315,3 +369,9 @@ after a Finish even when the store failed.
    L3+R3 is held), turn the switch off and confirm silence, then **Test Toast** and confirm the
    message appears, and a final `DualSensePlus+ Stopped` on the UI Stop button. `settings.cfg`
    should read `toasts_enabled=0` after the switch is turned off, and survive a relaunch.
+10. User binding: switch accounts on the console, then press **Rebind Pad** on the affected
+    player. Confirm the log shows `p1 rebound: handle=N (was M) user_id=0x... source=foreground`,
+    the UI readout changes to the new hex id and handle, the toast
+    `DualSensePlus+ [P1] Rebound (0x...)` appears, and the pad now belongs to the new user.
+    Then write `0x10000000` into `/data/dualsenseplus/bind_user` and rebind again: the log must
+    say `source=override`.

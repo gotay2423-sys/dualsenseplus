@@ -35,8 +35,10 @@
 #define DSPLUS_VDEV_PROTO       3   /* DualSense */
 #define DSPLUS_VDEV_CLASS_PAD   1
 
-/* User ids the virtual pads are registered under; verified on hardware.
- * Keeping P2 on its own id makes the system's user picker name both pads. */
+/* Fallback user ids, used only when SceUserService cannot name a real account.
+ * P1 keeps its own id and P2 a different one, so the system's user picker can
+ * still tell the two virtual pads apart. The resolved id is what is actually
+ * registered; see dsplus_vpad_resolve_user(). */
 #define DSPLUS_VPAD_USER_P1     1
 #define DSPLUS_VPAD_USER_P2     2
 #define DSPLUS_VPAD_USER        DSPLUS_VPAD_USER_P1
@@ -86,12 +88,20 @@ _Static_assert(sizeof(dsplus_vpad_report_t) == 0xA0,
 /* One registered virtual DualSense. Zero it with dsplus_vpad_init() before
  * first use; every other call takes the instance it should act on. */
 typedef struct {
-    int      fd;        /* /dev/hid for this pad, -1 when not opened      */
-    int32_t  handle;    /* kernel device handle from HID_ADD_DEVICE      */
-    bool     active;    /* registered with the kernel right now          */
-    int      add_calls; /* HID_ADD_DEVICE attempts, kept across re-adds  */
+    int      fd;         /* /dev/hid for this pad, -1 when not opened      */
+    int32_t  handle;     /* kernel device handle from HID_ADD_DEVICE      */
+    bool     active;     /* registered with the kernel right now          */
+    int      add_calls;  /* HID_ADD_DEVICE attempts, kept across re-adds  */
+    uint32_t bound_user; /* SceUserService user id this pad is bound to   */
     dsplus_vpad_report_t report;
 } dsplus_vpad_t;
+
+/* SceUserService login list: four slots, each either a real user id or the
+ * invalid sentinel. Declared here (not included from a Sony header, which the
+ * payload SDK does not ship) so the layout is fixed in one place. */
+typedef struct {
+    int32_t userId[4];
+} dsplus_login_user_list_t;
 
 /* SCE_PAD_BUTTON_* bits, as carried in the report's button word. */
 #define DSPLUS_PAD_L3        0x00000002u
@@ -132,6 +142,18 @@ int dsplus_vpad_open(dsplus_vpad_t *vp);
 
 /* Register a virtual DualSense owned by user_id. Returns 0 on success. */
 int dsplus_vpad_create(dsplus_vpad_t *vp, uint32_t user_id);
+
+/* Work out which PS5 user this pad should belong to, through SceUserService.
+ *
+ * pad_index 0 (player 1) prefers the foreground user, then the initial user,
+ * and only falls back to DSPLUS_VPAD_USER_P1. pad_index 1 (player 2) takes the
+ * first logged-in user that is not exclude_user, then DSPLUS_VPAD_USER_P2.
+ *
+ * /data/dualsenseplus/bind_user, when it holds a valid user id, overrides all
+ * of that for player 1. source_out (optional) receives a short static label:
+ * "override", "foreground", "initial", "login_list" or "fallback". */
+uint32_t dsplus_vpad_resolve_user(int pad_index, uint32_t exclude_user,
+                                  const char **source_out);
 
 /* True while this pad is registered with the kernel. */
 bool dsplus_vpad_is_active(const dsplus_vpad_t *vp);

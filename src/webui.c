@@ -79,6 +79,10 @@ typedef struct {
      * HTTP side only ever fills these in, the input loop only ever takes. */
     dsplus_cal_op_t    pending_cal[DSPLUS_MAX_PADS];
     bool               pending_cal_permanent[DSPLUS_MAX_PADS];
+
+    /* POST /api/rebind: bits of pads the input loop must re-attach to a user.
+     * Set here, cleared by dsplus_webui_take_rebind_mask(). */
+    uint32_t           pending_rebind_mask;
 } dsplus_webui_state_t;
 
 static dsplus_webui_state_t g_state;
@@ -496,6 +500,11 @@ static size_t build_state_json(char *out, size_t cap)
                tel.nvs_locked ? "true" : "false",
                (unsigned)tel.nvs_raw);
 
+    /* User binding of the viewed pad: the SceUserService id its /dev/hid
+     * device was registered under and the kernel handle it got back. */
+    len = jadd(out, cap, len, "\"vpad_user\":%u,\"vpad_handle\":%d,",
+               (unsigned)tel.vpad_user, (int)tel.vpad_handle);
+
     {
         /* Free text from the firmware-facing helpers, so it is escaped like
          * the profile name: one field can never break the document. */
@@ -527,11 +536,14 @@ static size_t build_state_json(char *out, size_t cap)
     for (int pad = 0; pad < DSPLUS_MAX_PADS; pad++) {
         len = jadd(out, cap, len,
                    "%s{\"pad\":%d,\"connected\":%s,\"model\":\"%s\","
-                   "\"firmware\":\"%s\",\"active\":%d,\"frames\":%llu}",
+                   "\"firmware\":\"%s\",\"active\":%d,\"frames\":%llu,"
+                   "\"vpad_user\":%u,\"vpad_handle\":%d}",
                    pad ? "," : "", pad,
                    pad_tel[pad].connected ? "true" : "false",
                    pad_tel[pad].model, pad_tel[pad].firmware,
-                   slots[pad], (unsigned long long)pad_tel[pad].frames);
+                   slots[pad], (unsigned long long)pad_tel[pad].frames,
+                   (unsigned)pad_tel[pad].vpad_user,
+                   (int)pad_tel[pad].vpad_handle);
     }
 
     len = jadd(out, cap, len, "],\"toasts_enabled\":%s}",
@@ -642,6 +654,51 @@ static void handle_pad(int fd, int blen, const dsplus_req_ctx_t *ctx)
     pthread_mutex_lock(&g_state.lock);
     g_state.view_pad = (int)pad;
     pthread_mutex_unlock(&g_state.lock);
+
+    respond_json(fd, 200, "OK", k_ok_true);
+}
+
+/* POST /api/rebind: re-attach a virtual pad to whatever user SceUserService
+ * names right now, without restarting the payload. Optional pad=0|1; absent
+ * means the pad the page is looking at.
+ *
+ * This thread never touches /dev/hid: it only sets a bit and answers, and the
+ * input loop does the destroy/resolve/create in dsplus_webui_take_rebind_mask()
+ * at a safe point between two transform passes. */
+static void handle_rebind(int fd, int blen, const dsplus_req_ctx_t *ctx)
+{
+    char text[16];
+    int pad;
+    bool busy;
+
+    pthread_mutex_lock(&g_state.lock);
+
+    pad = g_state.view_pad;
+    if (pad < 0 || pad >= DSPLUS_MAX_PADS)
+        pad = 0;
+
+    if (body_value(g_body, blen, "pad", text, sizeof(text)) == 0) {
+        char *end = NULL;
+        long v = strtol(text, &end, 10);
+
+        if (end == text || *end != '\0' || v < 0 || v >= DSPLUS_MAX_PADS) {
+            pthread_mutex_unlock(&g_state.lock);
+            log_400(ctx, "pad out of range");
+            respond_text(fd, 400, "Bad Request", "pad must be 0 or 1\n");
+            return;
+        }
+        pad = (int)v;
+    }
+
+    /* A pending bit already means the input loop has not reached this pad
+     * yet, so a second click is coalesced instead of stacking two rebinds. */
+    busy = (g_state.pending_rebind_mask & (1u << pad)) != 0;
+    if (!busy)
+        g_state.pending_rebind_mask |= (1u << pad);
+
+    pthread_mutex_unlock(&g_state.lock);
+
+    DSPLUS_LOG("webui rebind pad=%d%s", pad, busy ? " (already queued)" : "");
 
     respond_json(fd, 200, "OK", k_ok_true);
 }
@@ -1061,6 +1118,11 @@ static void handle_client(int fd)
         return;
     }
 
+    if (is_post && strcmp(target, "/api/rebind") == 0) {
+        handle_rebind(fd, have, &ctx);
+        return;
+    }
+
     if (is_post && strcmp(target, "/api/toasts") == 0) {
         handle_toasts(fd, have, &ctx);
         return;
@@ -1226,6 +1288,7 @@ int dsplus_webui_start(void)
         g_state.pending_cal_permanent[pad] = false;
     }
     g_state.pending_apply_mask = 0;
+    g_state.pending_rebind_mask = 0;
     g_state.view_pad = 0;
 
     /* A dropped browser connection must not raise SIGPIPE and take the whole
@@ -1399,6 +1462,21 @@ void dsplus_webui_sync_pad(int pad, dsplus_transform_t *t)
     }
 
     pthread_mutex_unlock(&g_state.lock);
+}
+
+uint32_t dsplus_webui_take_rebind_mask(void)
+{
+    uint32_t mask;
+
+    if (!g_started)
+        return 0;
+
+    pthread_mutex_lock(&g_state.lock);
+    mask = g_state.pending_rebind_mask;
+    g_state.pending_rebind_mask = 0;
+    pthread_mutex_unlock(&g_state.lock);
+
+    return mask;
 }
 
 

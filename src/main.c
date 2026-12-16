@@ -289,6 +289,18 @@ typedef struct {
     char                 fw_text[24];
 } dsplus_pad_ctx_t;
 
+/* The user id the other player's virtual pad is bound to, or 0 when it has
+ * none yet. Player 2 asks for this so SceUserService hands it a different
+ * account than player 1: two pads under one user would collapse into one. */
+static uint32_t other_pad_user(const dsplus_pad_ctx_t *pads, int pad)
+{
+    for (int j = 0; j < DSPLUS_MAX_PADS; j++) {
+        if (j != pad && pads[j].vpad_user)
+            return pads[j].vpad_user;
+    }
+    return 0;
+}
+
 /* A failed insert is usually transient; only a sustained run of failures
  * means the kernel dropped the pad. Re-registering first removes the old
  * handle, so a recovery never leaves two devices behind on one player. */
@@ -315,6 +327,8 @@ static void submit_frame(dsplus_pad_ctx_t *p, const dsplus_pad_frame_t *frame)
                p->tag, p->submit_failures);
     dsplus_vpad_destroy(&p->vpad);
     dsplus_vpad_create(&p->vpad, p->vpad_user);
+    p->tel.vpad_user = p->vpad_user;
+    p->tel.vpad_handle = p->vpad.handle;
     p->submit_failures = 0;
 }
 
@@ -332,10 +346,14 @@ static void submit_neutral(dsplus_pad_ctx_t *p)
 }
 
 /* Registers this pad's virtual DualSense. Player 1 does it at start-up; player
- * 2 the first time a second controller appears. A failure is logged once and
- * leaves that pad running blind rather than retrying forever. */
-static void vpad_provision(dsplus_pad_ctx_t *p)
+ * 2 the first time a second controller appears. The owning user id comes from
+ * SceUserService, not a constant. A failure is logged once and leaves that pad
+ * running blind rather than retrying forever. */
+static void vpad_provision(dsplus_pad_ctx_t *pads, int pad)
 {
+    dsplus_pad_ctx_t *p = &pads[pad];
+    const char *source = "fallback";
+
     if (p->vpad_tried)
         return;
     p->vpad_tried = true;
@@ -345,15 +363,100 @@ static void vpad_provision(dsplus_pad_ctx_t *p)
         return;
     }
 
+    p->vpad_user = dsplus_vpad_resolve_user(pad, other_pad_user(pads, pad),
+                                            &source);
+    p->tel.vpad_user = p->vpad_user;
+
+    DSPLUS_LOG("%s resolved user_id=0x%08X (%u) source=%s", p->tag,
+               (unsigned)p->vpad_user, (unsigned)p->vpad_user, source);
+
     if (dsplus_vpad_create(&p->vpad, p->vpad_user) != 0) {
         DSPLUS_LOG("%s: virtual pad unavailable, input will run blind", p->tag);
         return;
     }
 
+    p->tel.vpad_handle = p->vpad.handle;
+
     submit_neutral(p);
-    DSPLUS_LOG("%s virtual pad registered (user %u, handle %d), "
+    DSPLUS_LOG("%s virtual pad registered (user_id=0x%08X (%u), handle %d), "
                "persistent across unplug",
-               p->tag, (unsigned)p->vpad_user, (int)p->vpad.handle);
+               p->tag, (unsigned)p->vpad_user, (unsigned)p->vpad_user,
+               (int)p->vpad.handle);
+}
+
+/* ---- On-demand rebind (POST /api/rebind) --------------------------------
+ *
+ * Re-attaches one virtual pad to whatever user SceUserService names now, which
+ * is what fixes a pad registered under the wrong profile after a user switch
+ * on the console. Runs on the input loop only: /dev/hid is never touched by
+ * the HTTP thread.
+ */
+static void rebind_pad(dsplus_pad_ctx_t *pads, int pad)
+{
+    dsplus_pad_ctx_t *p = &pads[pad];
+    const char *source = "fallback";
+    int32_t old_handle = p->vpad.handle;
+    uint32_t uid;
+
+    p->vpad_tried = true;
+
+    if (p->vpad.fd < 0 && dsplus_vpad_open(&p->vpad) != 0) {
+        /* Leave the slot claimable: the next controller connect (or a second
+         * Rebind tap) retries provisioning instead of the player staying
+         * permanently without a virtual pad. */
+        p->vpad_tried = false;
+        DSPLUS_LOG("%s rebind: /dev/hid unavailable", p->tag);
+        dsplus_notify_send(DSPLUS_NOTIFY_KEY_NONE,
+                           "%s [P%d]: rebind failed (no /dev/hid)",
+                           DSPLUS_NAME, pad + 1);
+        return;
+    }
+
+    /* Remove first: the kernel only names the pad once, so re-registering a
+     * live handle would leave the old one behind under the old user. */
+    dsplus_vpad_destroy(&p->vpad);
+
+    uid = dsplus_vpad_resolve_user(pad, other_pad_user(pads, pad), &source);
+    p->vpad_user = uid;
+    p->tel.vpad_user = uid;
+    p->tel.vpad_handle = -1;
+    p->submit_failures = 0;
+
+    if (dsplus_vpad_create(&p->vpad, uid) != 0) {
+        p->vpad_tried = false;
+        dsplus_webui_publish_pad(pad, &p->transform, &p->tel);
+        DSPLUS_LOG("%s rebind failed: user_id=0x%08X (%u) source=%s", p->tag,
+                   (unsigned)uid, (unsigned)uid, source);
+        dsplus_notify_send(DSPLUS_NOTIFY_KEY_NONE,
+                           "%s [P%d]: rebind failed", DSPLUS_NAME, pad + 1);
+        return;
+    }
+
+    submit_neutral(p);
+
+    p->tel.vpad_handle = p->vpad.handle;
+    dsplus_webui_publish_pad(pad, &p->transform, &p->tel);
+
+    DSPLUS_LOG("%s rebound: handle=%d (was %d) user_id=0x%08X (%u) source=%s",
+               p->tag, (int)p->vpad.handle, (int)old_handle, (unsigned)uid,
+               (unsigned)uid, source);
+
+    dsplus_notify_send(DSPLUS_NOTIFY_KEY_NONE, "%s [P%d] Rebound (0x%08X)",
+                       DSPLUS_NAME, pad + 1, (unsigned)uid);
+}
+
+/* Applies every rebind the web UI queued, on the pad it was queued for. */
+static void service_rebind(dsplus_pad_ctx_t *pads)
+{
+    uint32_t mask = dsplus_webui_take_rebind_mask();
+
+    if (!mask)
+        return;
+
+    for (int i = 0; i < DSPLUS_MAX_PADS; i++) {
+        if (mask & (1u << i))
+            rebind_pad(pads, i);
+    }
 }
 
 /* ---- Connect banner ----------------------------------------------------- */
@@ -882,7 +985,7 @@ static void try_connect_pad(dsplus_pad_ctx_t *pads, int pad)
 
     /* Player 1 is already registered; player 2 claims its slot here, on the
      * first controller it ever sees, and keeps it across unplugs. */
-    vpad_provision(p);
+    vpad_provision(pads, pad);
 
     dsplus_hid_reset();
     log_banner(p, &nvs);
@@ -946,6 +1049,9 @@ int main(void)
                  "no calibration request yet");
         /* Nothing has failed before the first request. */
         p->tel.cal_ok = true;
+        /* No /dev/hid handle before vpad_provision() resolves a user. */
+        p->tel.vpad_user = p->vpad_user;
+        p->tel.vpad_handle = -1;
         snprintf(p->fw_text, sizeof(p->fw_text), "%s", "unavailable");
     }
 
@@ -1019,7 +1125,7 @@ int main(void)
      * the system sees a single stable slot for the lifetime of the payload.
      * Player 2 registers its slot the first time a second controller shows
      * up (vpad_provision() in the scan below). */
-    vpad_provision(p1);
+    vpad_provision(pads, 0);
 
     DSPLUS_LOG("waiting for a USB DualSense (VID %04X), up to two players...",
                DSPLUS_VID);
@@ -1060,6 +1166,10 @@ int main(void)
          * was queued for so the 40 ms feature transactions stay off the web
          * UI thread. */
         service_calibration(pads);
+
+        /* A pad re-attach requested from the web UI (POST /api/rebind): the
+         * kernel devices are only ever touched from here. */
+        service_rebind(pads);
 
         /* Both pads keep reporting while their controller is away: a silent
          * slot is what makes the system think the pad went away. */

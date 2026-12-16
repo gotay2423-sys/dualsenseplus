@@ -28,7 +28,20 @@
  * truncated rather than dropped. */
 #define LOG_LINE_MAX 1024
 
-static int g_log_fd = -1;
+/* Hard ceiling for the log file per launch. A payload that runs for days with
+ * a chatty controller must never fill /data: once this is reached the file is
+ * closed and the session continues on klog and stdout alone. */
+#define LOG_FILE_CAP (2u * 1024u * 1024u)
+
+static int           g_log_fd = -1;
+static unsigned long g_log_bytes;
+
+/* Written into the file as its very last line, then echoed to the two
+ * remaining destinations. Kept at file scope so the cap check can reserve
+ * room for it and the file never grows past LOG_FILE_CAP. */
+static const char k_log_cap_warn[] =
+    DSPLUS_LOG_PREFIX " log file cap (2 MB) reached; "
+    "continuing on klog/stdout only\n";
 
 static void make_data_dir(void)
 {
@@ -47,10 +60,42 @@ void dsplus_log_open(void)
 
     /* O_TRUNC: a fresh launch starts a fresh log, so the file always
      * describes the currently running instance. */
+    g_log_bytes = 0;
     g_log_fd = open(DSPLUS_LOG_PATH, O_WRONLY | O_CREAT | O_TRUNC, 0666);
     if (g_log_fd < 0)
         fprintf(stderr, DSPLUS_LOG_PREFIX " cannot open %s errno=%d\n",
                 DSPLUS_LOG_PATH, errno);
+}
+
+/* Writes one finished line to the log file, enforcing LOG_FILE_CAP. The cap
+ * also reserves room for the closing warning, so the file itself never ends
+ * up larger than 2 MB. After that one line the descriptor is closed and the
+ * rest of the session logs to klog and stdout only. */
+static void log_file_write(const char *line, size_t len)
+{
+    if (g_log_fd < 0)
+        return;
+
+    if (g_log_bytes + len + sizeof(k_log_cap_warn) - 1 >
+        (unsigned long)LOG_FILE_CAP) {
+        ssize_t w = write(g_log_fd, k_log_cap_warn,
+                          sizeof(k_log_cap_warn) - 1);
+        (void)w;
+
+        close(g_log_fd);
+        g_log_fd = -1;
+
+        /* The warning itself has to reach the two remaining destinations, so
+         * it is not lost with the file. */
+        klog_puts(k_log_cap_warn);
+        fputs(k_log_cap_warn, stdout);
+        fflush(stdout);
+        return;
+    }
+
+    ssize_t w = write(g_log_fd, line, len);
+    if (w > 0)
+        g_log_bytes += (unsigned long)w;
 }
 
 void dsplus_log_close(void)
@@ -87,8 +132,5 @@ void dsplus_log_emit(const char *fmt, ...)
     fputs(line, stdout);
     fflush(stdout);
 
-    if (g_log_fd >= 0) {
-        ssize_t ignored = write(g_log_fd, line, len);
-        (void)ignored;
-    }
+    log_file_write(line, len);
 }

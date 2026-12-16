@@ -55,7 +55,7 @@ SYSROOT_FLAGS := --start-no-unused-arguments \
 
 # Sony's runtime stubs must come after the objects.
 USER_LIBS := --start-no-unused-arguments \
-	-lSceLibcInternal -lSceNet \
+	-lSceLibcInternal -lSceNet -lSceUserService \
 	--end-no-unused-arguments
 
 CFLAGS := -O2 -g -Wall -Wextra -Wno-unused-parameter -I include

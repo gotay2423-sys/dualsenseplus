@@ -27,6 +27,11 @@
  * per-slot profile files so a profile export never carries them. */
 #define DSPLUS_SETTINGS_PATH DSPLUS_DATA_DIR "/settings.cfg"
 
+/* Optional P1 user-binding override: one user id, hex (0x...) or decimal.
+ * Written by hand over FTP when SceUserService cannot name the right account
+ * (for example on a console where nobody is logged in yet). */
+#define DSPLUS_BIND_PATH     DSPLUS_DATA_DIR "/bind_user"
+
 /* ---- Controller identity */
 
 #define DSPLUS_VID                  0x054C

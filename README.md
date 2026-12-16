@@ -54,6 +54,7 @@ The read-only NVS status query (`0x80 {03 03}` then `0x81`) sits behind
 | Lifetime | whole process | stays registered after the first connect, reports neutral while away |
 | Slot file | remembers and persists `active_profile` | starts on slot 0, never writes `active_profile` |
 | USB node | first scan match | scan match that is not player 1's node |
+| Bound user | foreground user, then initial user, then `1` | first logged-in user other than player 1, then `2` |
 
 Both pads keep reporting neutral frames every 50 ms while their controller is
 away, so neither slot ever goes silent and the system never re-opens the
@@ -65,6 +66,32 @@ Each pad reads its own `poll()` entry, and the loop drains every ready pad
 before ever blocking, so one player's burst cannot delay the other's frame.
 `/dev/hid` is opened once per pad: two descriptors, two kernel handles, two
 `0xA0` report buffers, one shared layout.
+
+### User binding (v1.1c)
+
+The owning user id is no longer a constant. `src/vpad.c` links against
+`-lSceUserService` and resolves it through the Sony stub at registration time:
+
+| Order | Call | `source` |
+| --- | --- | --- |
+| 0 (P1 only) | `/data/dualsenseplus/bind_user`, hex `0x...` or decimal | `override` |
+| 1 (P1) | `sceUserServiceGetForegroundUser()` | `foreground` |
+| 2 (P1) | `sceUserServiceGetInitialUser()` | `initial` |
+| 1 (P2) | `sceUserServiceGetLoginUserIdList()`, first id != P1's | `login_list` |
+| last | `DSPLUS_VPAD_USER_P1` (1) / `DSPLUS_VPAD_USER_P2` (2) | `fallback` |
+
+`sceUserServiceInitialize(NULL)` is called once, lazily, and
+`0x80960003` (already initialized) counts as success. `-1` / `0xFFFFFFFF` and
+`0` are treated as "no user". The resolved id is stored on the pad instance and
+logged in hex and decimal on `HID_ADD_DEVICE`, plus one
+`p1 resolved user_id=0x10000000 (268435456) source=foreground` line.
+
+P1 resolves at start-up, before any controller is attached; P2 on its first
+connect. P2 asks for a *different* user than P1, so two virtual pads never
+collapse into one. Rebind a running pad
+from the web UI (**Profile & System -> Rebind Pad**) or with
+`POST /api/rebind`: the input loop destroys the pad, resolves again and
+re-registers it, then shows a `DualSensePlus+ [P1] Rebound (0x10000000)` toast.
 
 ## Build
 
@@ -86,7 +113,7 @@ make strip      # -> out/dualsenseplus.stripped.elf
 make clean
 ```
 
-Current sizes: **382,160 B** unstripped, **214,352 B** stripped.
+Current sizes: **418,784 B** unstripped, **247,120 B** stripped.
 
 ## Send, and hot redeploy
 
@@ -128,6 +155,15 @@ every launch and flushed per line, so it always describes the running instance.
 delete both virtual pads, close every ugen descriptor and remove the pid file.
 `/data/dualsenseplus/settings.cfg` holds global UI preferences - today just
 `toasts_enabled=0|1` (see [TV toasts](#tv-toasts-v11a)).
+`/data/dualsenseplus/bind_user` is the optional player 1 user-id override (see
+[User binding](#user-binding-v11c)).
+
+The log file is capped at **2 MB per launch**. When the next line would cross
+that, one final warning goes into the file -
+`[DualSensePlus+] log file cap (2 MB) reached; continuing on klog/stdout only` -
+the descriptor is closed, and the rest of the session logs to klog and stdout
+alone. The file is also re-opened empty on the next launch, so the cap is what
+keeps a long-running payload from filling `/data`.
 
 ## Expected startup log
 
@@ -148,8 +184,10 @@ delete both virtual pads, close every ugen descriptor and remove the pid file.
 [DualSensePlus+] drift sample 500 ms, idle frames every 50 ms
 [DualSensePlus+] profile cycle combo: hold L3 + R3 for 1000 ms (masked from pad output)
 [DualSensePlus+] edge shortcut: Fn + Triangle/Circle/Cross/Square jumps to slot 1/2/3/4 (face press masked from pad output)
-[DualSensePlus+] HID_ADD_DEVICE ok: add #1 handle=0 user=1 proto=3 class=1 desc=168 bytes
-[DualSensePlus+] p1 virtual pad registered (user 1, handle 0), persistent across unplug
+[DualSensePlus+] SceUserService ready (init 0x00000000)
+[DualSensePlus+] p1 resolved user_id=0x10000000 (268435456) source=foreground
+[DualSensePlus+] HID_ADD_DEVICE ok: add #1 handle=0 user_id=0x10000000 (268435456) proto=3 class=1 desc=168 bytes
+[DualSensePlus+] p1 virtual pad registered (user_id=0x10000000 (268435456), handle 0), persistent across unplug
 [DualSensePlus+] waiting for a USB DualSense (VID 054C), up to two players...
 [DualSensePlus+] usb 1.3: config 1 descriptor 184 bytes, 4 interfaces
 [DualSensePlus+] usb 1.3: HID interface 3, Interrupt IN 0x84 (ep4), Interrupt OUT 0x03 (ep3)
@@ -282,6 +320,7 @@ ELF. Open it from a phone on the same network.
 | `GET /api/state` | - | telemetry for the viewed pad + all four slots as one JSON document |
 | `GET /api/export` | `?slot=0..3` optional | that slot as `.cfg` text (default: the viewed pad's slot) |
 | `POST /api/pad` | `pad=0\|1` | switch which player the page views |
+| `POST /api/rebind` | `pad=0\|1` optional | re-attach that pad (default: the viewed one) to the current SceUserService user |
 | `POST /api/select` | `slot=0..3` | switch the viewed pad's slot (player 1 also persists it) |
 | `POST /api/save` | `slot=` plus `key=value` lines | apply and write that slot's `.cfg` |
 | `POST /api/reset` | `slot=0..3` | rewrite that slot with its built-in defaults |
@@ -290,9 +329,10 @@ ELF. Open it from a phone on the same network.
 | `POST /api/shutdown` | - | clean stop: releases USB and `/dev/hid`, removes the pid file |
 
 `GET /api/state` keeps every top-level key it always had, now describing the
-pad the page is viewing, and adds `"pad"` plus a compact `"pads"` array (one
-entry per player: `pad`, `connected`, `model`, `firmware`, `active`, `frames`)
-and `"toasts_enabled"`.
+pad the page is viewing, and adds `"pad"`, `"vpad_user"` / `"vpad_handle"` for
+that pad, plus a compact `"pads"` array (one entry per player: `pad`,
+`connected`, `model`, `firmware`, `active`, `frames`, `vpad_user`,
+`vpad_handle`) and `"toasts_enabled"`.
 
 The page polls every 120 ms and shows a **P1 / P2 switcher** above the profile
 tabs - a dot plus model and slot per player, `Disconnected` when that player has
@@ -301,8 +341,9 @@ transformed dot, drift coordinates), L2/R2 bars, Edge LB/RB/FnL/FnR state,
 battery percentage/state, mute, the lightbar colour, a live response-curve graph
 per stick that follows the unsaved sliders, the full tuning form per slot with
 Apply & Save / Reset Slot, chord / turbo / toggle controls, Export and Import,
-the calibration wizard, a **TV Toasts: ON/OFF** switch with **Test Toast**, and
-a Stop button.
+the calibration wizard, a **TV Toasts: ON/OFF** switch with **Test Toast**, a
+**Rebind Pad** card that shows `Bound User: 0x...` / `handle N` for the viewed
+player, and a Stop button.
 
 The server is a single thread with 2 s socket timeouts and a short mutex around
 a small snapshot, so no browser can slow the USB read -> transform -> `/dev/hid`
@@ -396,6 +437,11 @@ send_payload.py           TCP sender, hot-redeploy via /api/shutdown, --follow
 - Output report `0x02` valid flags, lightbar/player offsets and the adaptive
   trigger blocks: community-verified shapes, logged verbatim on every push.
 - NVS lock word `0x03030201` / `0x03030200`.
+- SceUserService (v1.1c): `libSceUserService.so` is in `target/lib` with no
+  header in `target/include`, so the five prototypes are local to `src/vpad.c`;
+  `-lSceUserService` is taken from `samples/browser/Makefile`, and
+  `Initialize`, `GetForegroundUser`, `GetInitialUser` and
+  `GetLoginUserIdList` were all confirmed exported with `llvm-nm --dynamic`.
 
 **Needs a live PS5 to confirm**
 
@@ -415,6 +461,10 @@ send_payload.py           TCP sender, hot-redeploy via /api/shutdown, --follow
 - That a toast renders over a running game, and that the notification call is
   slow enough to be worth the worker thread (it is kept off the input loop
   either way).
+- That `sceUserServiceGetForegroundUser()` / `GetInitialUser()` return the ids
+  the console really assigns controllers to on 13.60 (expected `0x10000000 +
+  slot`) and that a P2 pad on the second logged-in user is accepted next to P1.
+  If not, `/data/dualsenseplus/bind_user` pins P1 without a rebuild.
 
 **Toolchain notes**
 
