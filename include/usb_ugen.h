@@ -58,4 +58,10 @@ int dsplus_ugen_get_feature(dsplus_ugen_t *dev, uint8_t report_id,
 int dsplus_ugen_set_feature(dsplus_ugen_t *dev, uint8_t report_id,
                             const uint8_t *buf, int len);
 
+/* One raw write to the HID Interrupt OUT endpoint (ep3). The node is opened
+ * O_NONBLOCK, so a transient EAGAIN is retried a few times with a 1 ms pause.
+ * Returns the byte count handed to the kernel, or -1 when the endpoint is
+ * missing, the device is closed, or the write finally failed. */
+int dsplus_ugen_write(dsplus_ugen_t *dev, const uint8_t *buf, int len);
+
 #endif /* DSPLUS_USB_UGEN_H */

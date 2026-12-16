@@ -87,6 +87,9 @@ typedef struct {
     dsplus_stick_cfg_t    rs;
     dsplus_trigger_cfg_t  l2;
     dsplus_trigger_cfg_t  r2;
+    uint8_t               led_r;   /* lightbar colour for this profile 0..255 */
+    uint8_t               led_g;
+    uint8_t               led_b;
     int8_t                remap[DSPLUS_BTN_COUNT]; /* source -> destination,
                                                     * -1 = not emitted      */
 } dsplus_profile_t;

@@ -8,10 +8,14 @@
  * against hardware. Offsets are documented inline so any live mismatch is
  * obvious rather than guessed at.
  *
- * GUARDRAIL: this file contains exactly one NVS-related transmit: the
- * read-only lock-status query (feature 0x80 sub-command 3,3 followed by
- * feature 0x81). There is no unlock sequence, no 0x82 calibration write, and
- * no NVS programming path anywhere in DualSensePlus+.
+ * GUARDRAIL: outside the Phase 3B calibration block (compiled only when
+ * DSPLUS_ENABLE_NVS_CAL is 1) this file contains exactly one NVS-related
+ * transmit: the read-only lock-status query (feature 0x80 sub-command 3,3
+ * followed by feature 0x81). The calibration block adds report 0x82/0x83 and
+ * the 0x80 unlock/lock pair, which is the only path in the project that can
+ * change the controller's stored stick calibration. It refuses anything that
+ * is not a standard DualSense (054C:0CE6) and is reachable only from the
+ * guarded /api/calibrate endpoint.
  */
 
 #ifndef DSPLUS_DS5_HID_H
@@ -82,6 +86,54 @@ int dsplus_hid_read_fw_info(dsplus_ugen_t *dev, dsplus_fw_info_t *out);
 
 /* Read-only NVS lock status. Mutex protected, 1000 ms budget. */
 int dsplus_hid_read_nvs_status(dsplus_ugen_t *dev, dsplus_nvs_status_t *out);
+
+/* Lightbar colour and player LEDs through USB Output Report 0x02 on the
+ * Interrupt OUT endpoint. Only the lightbar/player bits are marked valid, so
+ * rumble and the adaptive triggers are left exactly as the game set them.
+ * player_mask is the 5-LED bitmask (0x04 = LED 1 ... 0x1B = all four).
+ * Returns 0 when the report was handed to the endpoint, -1 otherwise. */
+int dsplus_hid_set_leds(dsplus_ugen_t *dev, uint8_t r, uint8_t g, uint8_t b,
+                        uint8_t player_mask);
+
+/* ---- Phase 3B: hardware stick calibration (report 0x82 / 0x83) -----------
+ *
+ * Same transaction shape the DualSense diagnostic tooling uses: one 64-byte
+ * SET_REPORT 0x82 carrying a command, device class and target, then a 64-byte
+ * GET_REPORT 0x83 whose first bytes echo what was asked and whose byte 3 is
+ * the state the controller reached. Nothing here is guessed: every value is
+ * logged, so a live mismatch is visible in dsplus.log.
+ */
+
+#define DSPLUS_CAL_REPORT_SET      0x82
+#define DSPLUS_CAL_REPORT_GET      0x83
+#define DSPLUS_CAL_REPORT_LEN      64
+#define DSPLUS_CAL_SETTLE_MS       40
+
+#define DSPLUS_CAL_DEV_STICKS      0x01
+#define DSPLUS_CAL_TARGET_CENTER   0x01
+#define DSPLUS_CAL_TARGET_RANGE    0x02
+
+#define DSPLUS_CAL_CMD_BEGIN       0x01
+#define DSPLUS_CAL_CMD_STORE       0x02
+#define DSPLUS_CAL_CMD_SAMPLE      0x03
+
+/* What the controller answered. raw[] is the first eight response bytes, so
+ * a failed step can be reported byte for byte instead of as a bare -1. */
+typedef struct {
+    bool    ok;         /* the response matched cmd, device and target     */
+    uint8_t raw[8];
+    int     set_rc;
+    int     get_rc;
+    char    msg[96];    /* one human-readable line for the UI and the log  */
+} dsplus_cal_result_t;
+
+/* Both of these are refused unless dev->pid is a standard DualSense. */
+int dsplus_hid_nvs_unlock(dsplus_ugen_t *dev, dsplus_nvs_status_t *out);
+int dsplus_hid_nvs_lock(dsplus_ugen_t *dev, dsplus_nvs_status_t *out);
+
+/* One 0x82/0x83 calibration step. Returns 0 when res->ok is true. */
+int dsplus_hid_cal_step(dsplus_ugen_t *dev, uint8_t cmd, uint8_t target,
+                        dsplus_cal_result_t *res);
 
 /* Once a feature transaction times out the handle is poisoned: no further
  * feature traffic is attempted until the device is reopened, so a wedged

@@ -22,6 +22,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <dev/usb/usb.h>
@@ -37,6 +38,11 @@
 #define DSPLUS_HID_REPORT_FEATURE 0x03
 
 #define DSPLUS_REJECT_MAX 32
+
+/* Interrupt OUT retry budget: the endpoint is non-blocking, so a few 1 ms
+ * attempts ride out the controller's poll window without stalling the loop. */
+#define DSPLUS_UGEN_WRITE_RETRIES  5
+#define DSPLUS_UGEN_WRITE_PAUSE_MS 1
 
 /* Descriptor tags from USB 2.0 table 9-5. The SDK's dev/usb/usb.h carries the
  * descriptor structures but not these values, and the top-level <usb.h> would
@@ -485,4 +491,46 @@ int dsplus_ugen_set_feature(dsplus_ugen_t *dev, uint8_t report_id,
     if (ioctl(dev->ctl_fd, USB_DO_REQUEST, &ur) != 0)
         return -1;
     return (int)ur.ucr_actlen;
+}
+
+/* 1 ms pacing for the EAGAIN retries below. */
+static void ugen_sleep_ms(int ms)
+{
+    struct timespec ts;
+
+    ts.tv_sec = ms / 1000;
+    ts.tv_nsec = (long)(ms % 1000) * 1000000L;
+    nanosleep(&ts, NULL);
+}
+
+int dsplus_ugen_write(dsplus_ugen_t *dev, const uint8_t *buf, int len)
+{
+    if (!dev || !dev->open || dev->out_fd < 0 || !buf || len <= 0)
+        return -1;
+
+    /* The Interrupt OUT node is opened O_NONBLOCK, so a controller that is
+     * between polls answers EAGAIN instead of queueing the report. A handful
+     * of 1 ms retries covers that window; a real stall stays a failure rather
+     * than blocking the input loop. EINTR costs nothing to retry because no
+     * bytes were consumed. */
+    int retries = 0;
+
+    for (;;) {
+        ssize_t n = write(dev->out_fd, buf, (size_t)len);
+
+        if (n >= 0)
+            return (int)n;
+
+        if (errno == EINTR)
+            continue;
+
+        if (errno != EAGAIN && errno != EWOULDBLOCK)
+            return -1;
+
+        if (retries >= DSPLUS_UGEN_WRITE_RETRIES)
+            return -1;
+
+        retries++;
+        ugen_sleep_ms(DSPLUS_UGEN_WRITE_PAUSE_MS);
+    }
 }

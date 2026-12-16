@@ -1,11 +1,11 @@
 /*
  * DualSensePlus+ - shared configuration and identity.
  *
- * Phase 1A: profiles, per-stick/trigger tuning and button remap. Everything in
- * this tree is read-only with respect to the controller's NVS flash: there is
- * no unlock opcode and no calibration write anywhere in this project. See
- * include/ds5_hid.h for the single, deliberately narrow NVS lock-status
- * *query*, which this build compiles out entirely.
+ * Phase 1A: profiles, per-stick/trigger tuning and button remap. The one
+ * exception to the read-only rule is Phase 3B's guided stick calibration,
+ * compiled behind DSPLUS_ENABLE_NVS_CAL: report 0x82/0x83 and the 0x80
+ * unlock/lock pair exist only there, are gated per request, and need an
+ * explicit acknowledgement before anything permanently touches NVS.
  */
 
 #ifndef DSPLUS_CONFIG_H
@@ -61,12 +61,20 @@
 
 /* NVS lock-status query (HID SET_REPORT 0x80 {03 03}, then GET_REPORT 0x81).
  *
- * 0 keeps every SET_REPORT out of this build so the corrected HID path is
- * verified with live input, resting drift and the remap toggle alone; only
- * the read-only GET_REPORT 0x20 identity read is issued. Set to 1 to re-enable
- * the read-only lock-state query. Neither value introduces an unlock opcode
- * or a calibration write. */
-#define DSPLUS_ENABLE_NVS_STATUS    0
+ * 1 issues the read-only lock-state query once per connect, which is what
+ * feeds the nvs block of /api/state; 0 keeps every SET_REPORT out of the
+ * build, leaving only the read-only GET_REPORT 0x20 identity read. */
+#define DSPLUS_ENABLE_NVS_STATUS    1
+
+/* Phase 3B hardware stick calibration (report 0x82 / 0x83, and the 0x80
+ * unlock/lock pair) behind the /api/calibrate endpoint.
+ *
+ * 1 compiles the guided calibration path: it is reachable only from the web
+ * UI, only for a standard DualSense (054C:0CE6), and every permanent write
+ * needs both an explicit UI acknowledgement and confirm=YES on the wire.
+ * 0 compiles the whole path out again: the helpers return -1 with an
+ * explanation and no 0x82 or unlock SET_REPORT exists in the image. */
+#define DSPLUS_ENABLE_NVS_CAL       1
 
 /* Consecutive failed virtual pad submits before the pad is torn down and
  * registered again. One-off failures are ignored so a live pad is never

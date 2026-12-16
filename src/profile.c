@@ -223,6 +223,9 @@ void dsplus_profile_defaults(int slot, dsplus_profile_t *out)
     switch (slot) {
     case 1:
         snprintf(out->name, sizeof(out->name), "FPS Crisp");
+        out->led_r = 0;
+        out->led_g = 220;
+        out->led_b = 255;
         stick_defaults(&out->ls, 6, DSPLUS_CURVE_LINEAR, false);
         stick_defaults(&out->rs, 5, DSPLUS_CURVE_QUICK, false);
         trigger_defaults(&out->l2, 0, 20);
@@ -231,6 +234,9 @@ void dsplus_profile_defaults(int slot, dsplus_profile_t *out)
 
     case 2:
         snprintf(out->name, sizeof(out->name), "Anti-Drift");
+        out->led_r = 255;
+        out->led_g = 160;
+        out->led_b = 0;
         stick_defaults(&out->ls, 14, DSPLUS_CURVE_PRECISE, true);
         stick_defaults(&out->rs, 14, DSPLUS_CURVE_PRECISE, true);
         trigger_defaults(&out->l2, 0, 100);
@@ -239,6 +245,9 @@ void dsplus_profile_defaults(int slot, dsplus_profile_t *out)
 
     case 3:
         snprintf(out->name, sizeof(out->name), "Remap Test");
+        out->led_r = 200;
+        out->led_g = 40;
+        out->led_b = 255;
         stick_defaults(&out->ls, 5, DSPLUS_CURVE_LINEAR, false);
         stick_defaults(&out->rs, 5, DSPLUS_CURVE_LINEAR, false);
         trigger_defaults(&out->l2, 0, 100);
@@ -250,6 +259,9 @@ void dsplus_profile_defaults(int slot, dsplus_profile_t *out)
     case 0:
     default:
         snprintf(out->name, sizeof(out->name), "Default");
+        out->led_r = 0;
+        out->led_g = 64;
+        out->led_b = 255;
         stick_defaults(&out->ls, 5, DSPLUS_CURVE_LINEAR, false);
         stick_defaults(&out->rs, 5, DSPLUS_CURVE_LINEAR, false);
         trigger_defaults(&out->l2, 0, 100);
@@ -313,7 +325,11 @@ int dsplus_profile_save(int slot, const dsplus_profile_t *p)
     buf_add(buf, sizeof(buf), &len, "l2_deadzone=%d\n", p->l2.deadzone_pct);
     buf_add(buf, sizeof(buf), &len, "l2_hair=%d\n", p->l2.hair_pct);
     buf_add(buf, sizeof(buf), &len, "r2_deadzone=%d\n", p->r2.deadzone_pct);
-    buf_add(buf, sizeof(buf), &len, "r2_hair=%d\n\n", p->r2.hair_pct);
+    buf_add(buf, sizeof(buf), &len, "r2_hair=%d\n", p->r2.hair_pct);
+
+    buf_add(buf, sizeof(buf), &len, "led_r=%d\n", p->led_r);
+    buf_add(buf, sizeof(buf), &len, "led_g=%d\n", p->led_g);
+    buf_add(buf, sizeof(buf), &len, "led_b=%d\n\n", p->led_b);
 
     for (int i = 0; i < DSPLUS_BTN_COUNT; i++) {
         char key[DSPLUS_PROFILE_NAME_MAX];
@@ -413,6 +429,19 @@ static void apply_kv(dsplus_profile_t *p, const char *key, const char *val)
     }
     if (ieq(key, "r2_hair")) {
         p->r2.hair_pct = clamp_int(parse_int(val, p->r2.hair_pct), 5, 100);
+        return;
+    }
+
+    if (ieq(key, "led_r")) {
+        p->led_r = (uint8_t)clamp_int(parse_int(val, p->led_r), 0, 255);
+        return;
+    }
+    if (ieq(key, "led_g")) {
+        p->led_g = (uint8_t)clamp_int(parse_int(val, p->led_g), 0, 255);
+        return;
+    }
+    if (ieq(key, "led_b")) {
+        p->led_b = (uint8_t)clamp_int(parse_int(val, p->led_b), 0, 255);
         return;
     }
 

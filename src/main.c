@@ -11,8 +11,10 @@
  * of disappearing, so the system never re-opens the "who is using this
  * controller" picker and never shows a second slot.
  *
- * Deliberately absent: any NVS unlock, any calibration write, any game hook,
- * any libScePad patching.
+ * Deliberately absent: any game hook, any libScePad patching, any automatic
+ * NVS or calibration write. Hardware stick calibration exists only as the
+ * Phase 3B endpoint-driven wizard, one step per request, with permanent writes
+ * behind an explicit confirmation.
  */
 
 #include <errno.h>
@@ -187,11 +189,18 @@ static void submit_neutral(void)
 
 /* ---- Connect banner ----------------------------------------------------- */
 
-static void log_banner(dsplus_ugen_t *usb, char *fw_text, size_t fw_cap)
+/* nvs_out is zeroed here and only filled when the read-only status query is
+ * enabled and answers, so the caller can publish it without extra checks. */
+static void log_banner(dsplus_ugen_t *usb, char *fw_text, size_t fw_cap,
+                       dsplus_nvs_status_t *nvs_out)
 {
     dsplus_model_t model = dsplus_hid_model_for(usb->pid);
     dsplus_fw_info_t fw;
     dsplus_nvs_status_t nvs;
+
+    memset(&nvs, 0, sizeof(nvs));
+    if (nvs_out)
+        memset(nvs_out, 0, sizeof(*nvs_out));
 
     DSPLUS_LOG("-----------------------------------------------");
     DSPLUS_LOG("%s phase 1a online", DSPLUS_NAME);
@@ -223,11 +232,14 @@ static void log_banner(dsplus_ugen_t *usb, char *fw_text, size_t fw_cap)
     if (dsplus_hid_read_nvs_status(usb, &nvs) == 0) {
         DSPLUS_LOG("NVS      %s (0x%08X)", nvs.locked ? "LOCKED" : "UNLOCKED",
                    (unsigned)nvs.raw);
+        if (nvs_out)
+            *nvs_out = nvs;
     } else {
         DSPLUS_LOG("NVS      unknown (read-only status query failed)");
     }
 #else
     (void)nvs;
+    (void)nvs_out;
     DSPLUS_LOG("NVS      status query disabled in this build (no SET_REPORT)");
 #endif
 
@@ -255,6 +267,36 @@ static void log_profile(const dsplus_transform_t *t)
                p->r2.deadzone_pct, p->r2.hair_pct);
 }
 
+/* ---- Controller LEDs ----------------------------------------------------
+ *
+ * The player indicator is a five-LED ring and firmware lights 1-4 in the
+ * standard pattern, so slot n shows player n+1. The lightbar colour comes
+ * from the active profile. Both are only re-sent when the profile under the
+ * controller changes: every call is one Interrupt OUT transfer.
+ */
+
+static void sync_controller_leds(dsplus_ugen_t *usb, const dsplus_transform_t *t)
+{
+    static const uint8_t player_masks[DSPLUS_PROFILE_SLOTS] = {
+        0x04,   /* slot 0, outer ring only: player 1 */
+        0x0A,   /* slot 1: player 2                 */
+        0x15,   /* slot 2: player 3                 */
+        0x1B    /* slot 3, all five: player 4       */
+    };
+
+    int slot;
+
+    if (!usb || !t || !usb->open || usb->out_fd < 0)
+        return;
+
+    slot = t->slot;
+    if (slot < 0 || slot >= DSPLUS_PROFILE_SLOTS)
+        slot = 0;
+
+    dsplus_hid_set_leds(usb, t->profile.led_r, t->profile.led_g,
+                        t->profile.led_b, player_masks[slot]);
+}
+
 /* ---- Web UI telemetry ---------------------------------------------------
  *
  * The input loop owns the controller and the transform; the web UI thread only
@@ -275,6 +317,9 @@ static void telemetry_idle(dsplus_telemetry_t *tel)
     tel->raw_buttons = 0;
     tel->out_buttons = 0;
     tel->edge_lb = tel->edge_rb = tel->edge_fn_l = tel->edge_fn_r = false;
+    tel->nvs_valid = false;
+    tel->nvs_locked = false;
+    tel->nvs_raw = 0;
 }
 
 static void telemetry_frame(dsplus_telemetry_t *tel,
@@ -311,6 +356,160 @@ static void telemetry_frame(dsplus_telemetry_t *tel,
     tel->edge_fn_r = in->fn2;
 
     tel->frames = frames;
+}
+
+/* ---- Phase 3B: guided hardware calibration ------------------------------
+ *
+ * The web UI queues one step at a time; the input loop executes it here,
+ * between two transform passes, so the 40 ms feature transactions never run on
+ * the server thread. A permanent run unlocks NVS only for the step that needs
+ * it, and the Finish step always checks the lock state and re-locks when it is
+ * unlocked, even when the store itself failed: leaving the controller unlocked
+ * is the one outcome that must never depend on a successful write.
+ */
+
+static void run_calibration(dsplus_ugen_t *usb, dsplus_transform_t *transform,
+                            dsplus_telemetry_t *tel, bool connected)
+{
+    dsplus_cal_op_t op = DSPLUS_CAL_OP_NONE;
+    dsplus_nvs_status_t nvs;
+    dsplus_cal_result_t res;
+    bool permanent = false;
+    bool nvs_read = false;
+    bool ok = false;
+    const char *stage = "idle";
+    char msg[96];
+
+    if (!dsplus_webui_take_cal(&op, &permanent))
+        return;
+
+    memset(&nvs, 0, sizeof(nvs));
+    memset(&res, 0, sizeof(res));
+    snprintf(msg, sizeof(msg), "%s", "request dropped");
+
+    if (!connected || !usb->open) {
+        snprintf(msg, sizeof(msg), "%s", "controller is not connected");
+        goto out;
+    }
+
+    if (usb->pid != DSPLUS_PID_DUALSENSE) {
+        snprintf(msg, sizeof(msg), "%s",
+                 "Standard DualSense (054C:0CE6) only");
+        goto out;
+    }
+
+    switch (op) {
+    case DSPLUS_CAL_OP_CENTER_BEGIN:
+    case DSPLUS_CAL_OP_RANGE_BEGIN: {
+        uint8_t target = (op == DSPLUS_CAL_OP_CENTER_BEGIN)
+                             ? DSPLUS_CAL_TARGET_CENTER
+                             : DSPLUS_CAL_TARGET_RANGE;
+
+        stage = (target == DSPLUS_CAL_TARGET_CENTER) ? "center" : "range";
+
+        if (permanent) {
+            nvs_read = true;
+            if (dsplus_hid_nvs_unlock(usb, &nvs) != 0) {
+                snprintf(msg, sizeof(msg),
+                         "NVS unlock failed (%s), %s calibration not started",
+                         nvs.valid ? (nvs.locked ? "still LOCKED" : "UNLOCKED")
+                                   : "no status",
+                         stage);
+                break;
+            }
+        }
+
+        ok = dsplus_hid_cal_step(usb, DSPLUS_CAL_CMD_BEGIN, target, &res) == 0;
+        snprintf(msg, sizeof(msg), "%s", res.msg);
+        break;
+    }
+
+    case DSPLUS_CAL_OP_CENTER_SAMPLE:
+        stage = "center";
+        ok = dsplus_hid_cal_step(usb, DSPLUS_CAL_CMD_SAMPLE,
+                                 DSPLUS_CAL_TARGET_CENTER, &res) == 0;
+        snprintf(msg, sizeof(msg), "%s", res.msg);
+        break;
+
+    case DSPLUS_CAL_OP_CENTER_FINISH:
+    case DSPLUS_CAL_OP_RANGE_FINISH: {
+        uint8_t target = (op == DSPLUS_CAL_OP_CENTER_FINISH)
+                             ? DSPLUS_CAL_TARGET_CENTER
+                             : DSPLUS_CAL_TARGET_RANGE;
+
+        stage = (target == DSPLUS_CAL_TARGET_CENTER) ? "center" : "range";
+
+        ok = dsplus_hid_cal_step(usb, DSPLUS_CAL_CMD_STORE, target, &res) == 0;
+        snprintf(msg, sizeof(msg), "%s", res.msg);
+
+        /* One read-only status query, then a lock whenever the controller is
+         * unlocked or this was a permanent run. */
+        nvs_read = true;
+
+        if (dsplus_hid_read_nvs_status(usb, &nvs) != 0) {
+            ok = false;
+            snprintf(msg, sizeof(msg),
+                     "%s; NVS status unreadable, use Refresh NVS", res.msg);
+            break;
+        }
+
+        if (permanent || !nvs.locked) {
+            if (dsplus_hid_nvs_lock(usb, &nvs) != 0) {
+                ok = false;
+                snprintf(msg, sizeof(msg),
+                         "%s; NVS re-lock FAILED, use Re-Lock NVS", res.msg);
+                break;
+            }
+            snprintf(msg, sizeof(msg), "%s, %s", res.msg,
+                     nvs.locked ? "NVS LOCKED" : "NVS still UNLOCKED");
+        } else {
+            snprintf(msg, sizeof(msg), "%s, NVS LOCKED", res.msg);
+        }
+
+        /* The stored centre is what the drift baseline was sampled against,
+         * so a successful store restarts the software baseline: the live
+         * canvases then show the newly calibrated centre immediately. */
+        if (ok)
+            dsplus_transform_restart_baseline(transform, mono_ms());
+        break;
+    }
+
+    case DSPLUS_CAL_OP_NVS_LOCK:
+        stage = "nvs";
+        nvs_read = true;
+        ok = dsplus_hid_nvs_lock(usb, &nvs) == 0;
+        snprintf(msg, sizeof(msg), "%s",
+                 ok ? (nvs.locked ? "NVS LOCKED" : "NVS still UNLOCKED")
+                    : "NVS lock failed");
+        break;
+
+    case DSPLUS_CAL_OP_NVS_REFRESH:
+        stage = "nvs";
+        nvs_read = true;
+        ok = dsplus_hid_read_nvs_status(usb, &nvs) == 0;
+        snprintf(msg, sizeof(msg), "%s",
+                 ok ? (nvs.locked ? "NVS LOCKED" : "NVS UNLOCKED")
+                    : "NVS status read failed");
+        break;
+
+    default:
+        snprintf(msg, sizeof(msg), "%s", "unknown calibration request");
+        break;
+    }
+
+out:
+    DSPLUS_LOG("cal %s: %s", ok ? "ok" : "failed", msg);
+
+    if (nvs_read) {
+        tel->nvs_valid = nvs.valid;
+        tel->nvs_locked = nvs.locked;
+        tel->nvs_raw = nvs.raw;
+    }
+
+    /* Publish first: it copies the caller's snapshot wholesale, so the
+     * calibration status has to be written by cal_done() after it. */
+    dsplus_webui_publish(transform, tel);
+    dsplus_webui_cal_done(ok, stage, msg, nvs_read ? &nvs : NULL);
 }
 
 int main(void)
@@ -400,8 +599,25 @@ int main(void)
         uint64_t now = mono_ms();
 
         /* Anything the web UI queued (slot switch, saved profile) lands here,
-         * at a safe point between two transform passes. */
-        dsplus_webui_sync(&transform);
+         * at a safe point between two transform passes. A slot switch or an
+         * edit of the active profile changes what the controller should be
+         * showing, so the LEDs are pushed once from here instead of on every
+         * frame. The comparison is on a copy, because sync() may replace the
+         * whole profile in place. */
+        {
+            dsplus_profile_t before = transform.profile;
+            int prev_slot = transform.slot;
+
+            dsplus_webui_sync(&transform);
+
+            if (transform.slot != prev_slot ||
+                memcmp(&before, &transform.profile, sizeof(before)) != 0)
+                sync_controller_leds(&usb, &transform);
+        }
+
+        /* One queued hardware calibration step (Phase 3B), executed here so
+         * the 40 ms feature transactions stay off the web UI thread. */
+        run_calibration(&usb, &transform, &tel, connected);
 
         if (!connected) {
             /* Keep the registered pad alive and neutral while no controller
@@ -417,11 +633,17 @@ int main(void)
                 last_scan_ms = now;
 
                 if (dsplus_ugen_open(&usb) == 0) {
+                    dsplus_nvs_status_t nvs;
+
                     connected = true;
                     piped = false;
 
                     dsplus_hid_reset();
-                    log_banner(&usb, fw_text, sizeof(fw_text));
+                    log_banner(&usb, fw_text, sizeof(fw_text), &nvs);
+
+                    /* The controller forgets its lightbar state across a
+                     * reconnect, so the active profile is re-applied here. */
+                    sync_controller_leds(&usb, &transform);
 
                     tel.connected = true;
                     tel.vid = usb.vid;
@@ -429,6 +651,13 @@ int main(void)
                     snprintf(tel.model, sizeof(tel.model), "%s",
                              dsplus_model_name(dsplus_hid_model_for(usb.pid)));
                     snprintf(tel.firmware, sizeof(tel.firmware), "%s", fw_text);
+
+                    /* Read-only lock state, straight from the banner query:
+                     * the UI shows it until the next unplug. */
+                    tel.nvs_valid = nvs.valid;
+                    tel.nvs_locked = nvs.locked;
+                    tel.nvs_raw = nvs.raw;
+
                     dsplus_webui_publish(&transform, &tel);
 
                     DSPLUS_LOG("sampling resting drift for %d ms",
@@ -477,8 +706,11 @@ int main(void)
         if (dsplus_hid_parse(report, n, &input) != 0)
             continue;
 
-        if (dsplus_transform_apply(&transform, &input, now, &frame))
+        if (dsplus_transform_apply(&transform, &input, now, &frame)) {
             log_profile(&transform);
+            /* L3 + R3 cycled the slot: light the new profile immediately. */
+            sync_controller_leds(&usb, &transform);
+        }
 
         submit_frame(&frame);
 

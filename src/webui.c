@@ -58,6 +58,11 @@ typedef struct {
     /* Queued by the HTTP thread, applied by the input loop. -1 means none. */
     int                pending_select;
     int                pending_apply;
+
+    /* Phase 3B: at most one calibration request may be in flight. The HTTP
+     * side only ever fills these in, the input loop only ever takes them. */
+    dsplus_cal_op_t    pending_cal;
+    bool               pending_cal_permanent;
 } dsplus_webui_state_t;
 
 static dsplus_webui_state_t g_state;
@@ -364,6 +369,9 @@ static size_t json_profile(char *out, size_t cap, size_t len, int slot,
     len = jadd(out, cap, len, "\"r2\":{\"dz\":%d,\"hair\":%d},",
                p->r2.deadzone_pct, p->r2.hair_pct);
 
+    len = jadd(out, cap, len, "\"led\":{\"r\":%u,\"g\":%u,\"b\":%u},",
+               (unsigned)p->led_r, (unsigned)p->led_g, (unsigned)p->led_b);
+
     len = jadd(out, cap, len, "\"remap\":[");
     for (int i = 0; i < DSPLUS_BTN_COUNT; i++)
         len = jadd(out, cap, len, "%d%s", (int)p->remap[i],
@@ -426,6 +434,31 @@ static size_t build_state_json(char *out, size_t cap)
                tel.edge_rb ? "true" : "false",
                tel.edge_fn_l ? "true" : "false",
                tel.edge_fn_r ? "true" : "false");
+
+    len = jadd(out, cap, len,
+               "\"nvs\":{\"valid\":%s,\"locked\":%s,\"raw\":%u},",
+               tel.nvs_valid ? "true" : "false",
+               tel.nvs_locked ? "true" : "false",
+               (unsigned)tel.nvs_raw);
+
+    {
+        /* Free text from the firmware-facing helpers, so it is escaped like
+         * the profile name: one field can never break the document. */
+        char stage[sizeof(tel.cal_stage) * 2 + 4];
+        char msg[sizeof(tel.cal_msg) * 2 + 4];
+
+        json_escape(stage, sizeof(stage), tel.cal_stage);
+        json_escape(msg, sizeof(msg), tel.cal_msg);
+
+        len = jadd(out, cap, len,
+                   "\"cal\":{\"supported\":%s,\"busy\":%s,\"ok\":%s,"
+                   "\"stage\":\"%s\",\"msg\":\"%s\"},",
+                   (tel.connected && tel.pid == DSPLUS_PID_DUALSENSE) ?
+                        "true" : "false",
+                   tel.cal_busy ? "true" : "false",
+                   tel.cal_ok ? "true" : "false",
+                   stage, msg);
+    }
 
     len = jadd(out, cap, len, "\"profiles\":[");
     for (int slot = 0; slot < DSPLUS_PROFILE_SLOTS; slot++)
@@ -538,6 +571,123 @@ static void handle_reset(int fd, int blen, const char *query,
     DSPLUS_LOG("webui reset slot=%d", slot);
 
     respond_json(fd, 200, "OK", k_ok_true);
+}
+
+/* ---- Phase 3B calibration endpoint -------------------------------------- */
+
+#if DSPLUS_ENABLE_NVS_CAL
+static dsplus_cal_op_t cal_op_from_text(const char *name)
+{
+    if (!name || !*name)
+        return DSPLUS_CAL_OP_NONE;
+    if (strcmp(name, "center_begin") == 0)
+        return DSPLUS_CAL_OP_CENTER_BEGIN;
+    if (strcmp(name, "center_sample") == 0)
+        return DSPLUS_CAL_OP_CENTER_SAMPLE;
+    if (strcmp(name, "center_finish") == 0)
+        return DSPLUS_CAL_OP_CENTER_FINISH;
+    if (strcmp(name, "range_begin") == 0)
+        return DSPLUS_CAL_OP_RANGE_BEGIN;
+    if (strcmp(name, "range_finish") == 0)
+        return DSPLUS_CAL_OP_RANGE_FINISH;
+    if (strcmp(name, "nvs_lock") == 0)
+        return DSPLUS_CAL_OP_NVS_LOCK;
+    if (strcmp(name, "nvs_refresh") == 0)
+        return DSPLUS_CAL_OP_NVS_REFRESH;
+    return DSPLUS_CAL_OP_NONE;
+}
+#endif
+
+static void handle_calibrate(int fd, int blen, const dsplus_req_ctx_t *ctx)
+{
+#if !DSPLUS_ENABLE_NVS_CAL
+    (void)blen;
+    log_400(ctx, "calibration compiled out");
+    respond_text(fd, 403, "Forbidden",
+                 "hardware calibration is compiled out of this build\n");
+#else
+    char op_text[24];
+    char perm_text[16];
+    char confirm_text[16];
+    dsplus_cal_op_t op;
+    bool permanent = false;
+    bool connected;
+    bool busy;
+    uint16_t pid;
+
+    if (body_value(g_body, blen, "op", op_text, sizeof(op_text)) != 0) {
+        log_400(ctx, "op is required");
+        respond_text(fd, 400, "Bad Request", "op is required\n");
+        return;
+    }
+
+    op = cal_op_from_text(op_text);
+    if (op == DSPLUS_CAL_OP_NONE) {
+        log_400(ctx, "unknown op");
+        respond_text(fd, 400, "Bad Request",
+                     "op must be center_begin, center_sample, center_finish, "
+                     "range_begin, range_finish, nvs_lock or nvs_refresh\n");
+        return;
+    }
+
+    if (body_value(g_body, blen, "permanent", perm_text, sizeof(perm_text)) == 0 &&
+        strcmp(perm_text, "1") == 0)
+        permanent = true;
+
+    /* The permanent gate is checked before anything is queued, so a request
+     * without the explicit confirmation never reaches the controller. */
+    if (permanent &&
+        (body_value(g_body, blen, "confirm", confirm_text, sizeof(confirm_text)) != 0 ||
+         strcasecmp(confirm_text, "YES") != 0)) {
+        log_400(ctx, "permanent without confirm=YES");
+        respond_text(fd, 400, "Bad Request",
+                     "confirmation required: permanent=1 needs confirm=YES\n");
+        return;
+    }
+
+    pthread_mutex_lock(&g_state.lock);
+
+    connected = g_state.tel.connected;
+    pid = g_state.tel.pid;
+    busy = g_state.tel.cal_busy || g_state.pending_cal != DSPLUS_CAL_OP_NONE;
+
+    if (connected && pid == DSPLUS_PID_DUALSENSE && !busy) {
+        g_state.pending_cal = op;
+        g_state.pending_cal_permanent = permanent;
+        snprintf(g_state.tel.cal_stage, sizeof(g_state.tel.cal_stage), "%s",
+                 "queued");
+        snprintf(g_state.tel.cal_msg, sizeof(g_state.tel.cal_msg), "%s",
+                 permanent ? "permanent request queued for the controller"
+                           : "temporary request queued for the controller");
+    }
+
+    pthread_mutex_unlock(&g_state.lock);
+
+    if (!connected) {
+        log_400(ctx, "calibration without a controller");
+        respond_text(fd, 400, "Bad Request", "controller not connected\n");
+        return;
+    }
+
+    if (pid != DSPLUS_PID_DUALSENSE) {
+        log_400(ctx, "calibration on a non-standard DualSense");
+        respond_text(fd, 400, "Bad Request",
+                     "Standard DualSense (054C:0CE6) only\n");
+        return;
+    }
+
+    if (busy) {
+        log_400(ctx, "calibration already in flight");
+        respond_text(fd, 409, "Conflict",
+                     "another calibration step is already pending\n");
+        return;
+    }
+
+    DSPLUS_LOG("webui calibrate op=%s permanent=%d", op_text,
+               permanent ? 1 : 0);
+
+    respond_json(fd, 200, "OK", k_ok_true);
+#endif
 }
 
 /* ---- One connection ----------------------------------------------------- */
@@ -688,6 +838,11 @@ static void handle_client(int fd)
         return;
     }
 
+    if (is_post && strcmp(target, "/api/calibrate") == 0) {
+        handle_calibrate(fd, have, &ctx);
+        return;
+    }
+
     if (is_get || is_post) {
         respond_text(fd, 404, "Not Found", "no such endpoint\n");
         return;
@@ -818,6 +973,14 @@ int dsplus_webui_start(void)
 
     g_state.pending_select = -1;
     g_state.pending_apply = -1;
+    g_state.pending_cal = DSPLUS_CAL_OP_NONE;
+    g_state.pending_cal_permanent = false;
+    snprintf(g_state.tel.cal_stage, sizeof(g_state.tel.cal_stage), "%s", "idle");
+    snprintf(g_state.tel.cal_msg, sizeof(g_state.tel.cal_msg), "%s",
+             "no calibration request yet");
+    /* Nothing has failed before the first request, so the UI does not open on
+     * a red "last step failed" line. */
+    g_state.tel.cal_ok = true;
 
     /* A dropped browser connection must not raise SIGPIPE and take the whole
      * payload down with it. */
@@ -857,7 +1020,19 @@ void dsplus_webui_publish(const dsplus_transform_t *t,
         return;
 
     pthread_mutex_lock(&g_state.lock);
-    g_state.tel = *tel;
+
+    /* The per-frame snapshot never carries calibration status: that belongs
+     * to dsplus_webui_cal_done() and the queued request, so it is copied
+     * across instead of being overwritten by every publish. */
+    {
+        dsplus_telemetry_t next = *tel;
+
+        next.cal_busy = g_state.tel.cal_busy;
+        next.cal_ok = g_state.tel.cal_ok;
+        memcpy(next.cal_stage, g_state.tel.cal_stage, sizeof(next.cal_stage));
+        memcpy(next.cal_msg, g_state.tel.cal_msg, sizeof(next.cal_msg));
+        g_state.tel = next;
+    }
 
     if (t && t->slot >= 0 && t->slot < DSPLUS_PROFILE_SLOTS) {
         /* Mirror the live profile, but never over a change the HTTP side has
@@ -868,6 +1043,62 @@ void dsplus_webui_publish(const dsplus_transform_t *t,
         if (g_state.pending_select < 0)
             g_state.active_slot = t->slot;
     }
+    pthread_mutex_unlock(&g_state.lock);
+}
+
+bool dsplus_webui_take_cal(dsplus_cal_op_t *op_out, bool *permanent_out)
+{
+    bool got = false;
+
+    if (!g_started)
+        return false;
+
+    pthread_mutex_lock(&g_state.lock);
+
+    if (g_state.pending_cal != DSPLUS_CAL_OP_NONE) {
+        dsplus_cal_op_t op = g_state.pending_cal;
+        bool permanent = g_state.pending_cal_permanent;
+
+        g_state.pending_cal = DSPLUS_CAL_OP_NONE;
+        g_state.pending_cal_permanent = false;
+
+        g_state.tel.cal_busy = true;
+        snprintf(g_state.tel.cal_msg, sizeof(g_state.tel.cal_msg), "%s",
+                 "talking to the controller");
+
+        if (op_out)
+            *op_out = op;
+        if (permanent_out)
+            *permanent_out = permanent;
+
+        got = true;
+    }
+
+    pthread_mutex_unlock(&g_state.lock);
+    return got;
+}
+
+void dsplus_webui_cal_done(bool ok, const char *stage, const char *msg,
+                           const dsplus_nvs_status_t *nvs_opt)
+{
+    if (!g_started)
+        return;
+
+    pthread_mutex_lock(&g_state.lock);
+
+    g_state.tel.cal_busy = false;
+    g_state.tel.cal_ok = ok;
+    snprintf(g_state.tel.cal_stage, sizeof(g_state.tel.cal_stage), "%s",
+             (stage && *stage) ? stage : "idle");
+    snprintf(g_state.tel.cal_msg, sizeof(g_state.tel.cal_msg), "%s",
+             msg ? msg : "");
+
+    if (nvs_opt) {
+        g_state.tel.nvs_valid = nvs_opt->valid;
+        g_state.tel.nvs_locked = nvs_opt->locked;
+        g_state.tel.nvs_raw = nvs_opt->raw;
+    }
+
     pthread_mutex_unlock(&g_state.lock);
 }
 

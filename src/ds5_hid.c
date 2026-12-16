@@ -6,14 +6,18 @@
  * DualSense diagnostic tools, and is the ONLY thing in this project that
  * transmits to the controller.
  *
- * GUARDRAIL: no unlock opcode, no calibration write, no NVS programming.
- * Nothing here can alter the controller's stored calibration.
+ * GUARDRAIL: outside the Phase 3B calibration block at the end of this file
+ * (compiled only when DSPLUS_ENABLE_NVS_CAL is 1) nothing here transmits an
+ * unlock opcode or a calibration write. That block is the single exception,
+ * refuses any controller that is not a standard DualSense, and is reachable
+ * only through the guarded /api/calibrate endpoint.
  */
 
 #include "ds5_hid.h"
 
 #include <errno.h>
 #include <pthread.h>
+#include <stdio.h>
 #include <string.h>
 #include <time.h>
 
@@ -30,6 +34,30 @@
 #define DSPLUS_NVS_LOCKED_WORD      0x03030201u
 #define DSPLUS_NVS_UNLOCKED_WORD    0x03030200u
 #define DSPLUS_NVS_SETTLE_MS        40
+
+/* USB Output Report 0x02 (lightbar + player LEDs) is 48 bytes including the
+ * report id. Offsets below follow the hid-playstation output layout. */
+#define DSPLUS_OUT_REPORT_ID        0x02
+#define DSPLUS_OUT_REPORT_LEN       48
+#define DSPLUS_OUT_VALID0           1
+#define DSPLUS_OUT_VALID1           2
+#define DSPLUS_OUT_VALID2           39
+#define DSPLUS_OUT_LIGHTBAR_SETUP   42
+#define DSPLUS_OUT_PLAYER_LEDS      44
+#define DSPLUS_OUT_LIGHTBAR_RED     45
+#define DSPLUS_OUT_LIGHTBAR_GREEN   46
+#define DSPLUS_OUT_LIGHTBAR_BLUE    47
+
+/* valid_flag1 bits: enable the lightbar and the player indicator only, so
+ * rumble and the adaptive triggers stay exactly as the game left them. */
+#define DSPLUS_OUT_LIGHTBAR_ENABLE  0x04
+#define DSPLUS_OUT_PLAYER_ENABLE    0x10
+
+/* valid_flag2 bit: enable the lightbar setup field. */
+#define DSPLUS_OUT_LIGHTBAR_SETUP_ENABLE 0x02
+
+/* lightbar_setup: light on, which also cancels the power-on fade. */
+#define DSPLUS_OUT_LIGHTBAR_ON      0x02
 
 static pthread_mutex_t g_feature_lock = PTHREAD_MUTEX_INITIALIZER;
 static bool g_poisoned;
@@ -297,5 +325,334 @@ int dsplus_hid_read_nvs_status(dsplus_ugen_t *dev, dsplus_nvs_status_t *out)
 
     DSPLUS_LOG("NVS status word unrecognised: 0x%08X", out->raw);
     return -1;
+#endif
+}
+
+/* ---- Output report 0x02: lightbar and player LEDs -----------------------
+ *
+ * The PlayStation button LED ring belongs to the firmware, which drives it
+ * from the player assignment; this report only sets the lightbar colour and
+ * the five player LEDs from the active profile. Every other byte stays zero
+ * and the valid flags cover just these two features, so a game that is using
+ * rumble or trigger effects does not see its state overwritten.
+ */
+int dsplus_hid_set_leds(dsplus_ugen_t *dev, uint8_t r, uint8_t g, uint8_t b,
+                        uint8_t player_mask)
+{
+    uint8_t rpt[DSPLUS_OUT_REPORT_LEN];
+    int rc;
+    int xerr;
+
+    if (!dev)
+        return -1;
+
+    memset(rpt, 0, sizeof(rpt));
+
+    rpt[0]                       = DSPLUS_OUT_REPORT_ID;
+    rpt[DSPLUS_OUT_VALID0]       = 0x00;
+    rpt[DSPLUS_OUT_VALID1]       = DSPLUS_OUT_LIGHTBAR_ENABLE |
+                                   DSPLUS_OUT_PLAYER_ENABLE;
+    rpt[DSPLUS_OUT_VALID2]       = DSPLUS_OUT_LIGHTBAR_SETUP_ENABLE;
+    rpt[DSPLUS_OUT_LIGHTBAR_SETUP] = DSPLUS_OUT_LIGHTBAR_ON;
+    rpt[DSPLUS_OUT_PLAYER_LEDS]  = (uint8_t)(player_mask & 0x1F);
+    rpt[DSPLUS_OUT_LIGHTBAR_RED]   = r;
+    rpt[DSPLUS_OUT_LIGHTBAR_GREEN] = g;
+    rpt[DSPLUS_OUT_LIGHTBAR_BLUE]  = b;
+
+    /* Exact endpoint outcome in the log: the only way to tell a working ep3
+     * write from a silent one on a unit that shows no light change. */
+    errno = 0;
+    rc = dsplus_ugen_write(dev, rpt, sizeof(rpt));
+    xerr = errno;
+
+    DSPLUS_LOG("output 0x02 LEDs: rc=%d errno=%d rgb=(%u,%u,%u) player=0x%02X",
+               rc, xerr, (unsigned)r, (unsigned)g, (unsigned)b,
+               (unsigned)(player_mask & 0x1F));
+
+    return rc < 0 ? -1 : 0;
+}
+
+/* ---- Phase 3B: hardware stick calibration -------------------------------
+ *
+ * Everything below is the only code path in DualSensePlus+ that can change the
+ * controller's stored calibration. It is compiled in only when
+ * DSPLUS_ENABLE_NVS_CAL is 1, refuses any device that is not a standard
+ * DualSense (054C:0CE6), respects the poisoned handle and takes the same
+ * feature_lock()/feature_unlock() mutex as the read-only queries above, so the
+ * input loop can never collide with a calibration transaction.
+ *
+ * Reports:
+ *   0x80 SET_REPORT  unlock {80 03 02 65 32 40 0C} / lock {80 03 01}
+ *   0x82 SET_REPORT  calibration command, 64 bytes zero padded
+ *   0x83 GET_REPORT  calibration response, 64 bytes
+ */
+
+#if DSPLUS_ENABLE_NVS_CAL
+
+#define DSPLUS_CAL_MODEL_MSG "Standard DualSense (054C:0CE6) only"
+
+/* The controller class is fixed for this phase: no Edge, no third-party pad,
+ * no unknown PID ever sees a calibration or unlock report. */
+static bool cal_device_ok(const dsplus_ugen_t *dev, const char *what,
+                          dsplus_cal_result_t *res)
+{
+    if (dev->pid == DSPLUS_PID_DUALSENSE)
+        return true;
+
+    DSPLUS_LOG("%s refused: %s (PID %04X)", what, DSPLUS_CAL_MODEL_MSG,
+               (unsigned)dev->pid);
+
+    if (res)
+        snprintf(res->msg, sizeof(res->msg), "%s", DSPLUS_CAL_MODEL_MSG);
+
+    return false;
+}
+
+static bool cal_ready(const dsplus_ugen_t *dev, const char *what,
+                      dsplus_cal_result_t *res)
+{
+    if (!dev || !dev->open)
+        return false;
+
+    if (g_poisoned) {
+        DSPLUS_LOG("%s refused: feature channel poisoned", what);
+        if (res)
+            snprintf(res->msg, sizeof(res->msg), "%s",
+                     "feature channel poisoned, reconnect the controller");
+        return false;
+    }
+
+    return true;
+}
+
+/* Shared body of the 0x80 unlock and lock reports: one SET_REPORT, the 40 ms
+ * settle the firmware needs, then the read-only 0x81 status query that says
+ * whether the state actually changed. */
+static int nvs_state_set(dsplus_ugen_t *dev, const uint8_t *payload, int plen,
+                         bool want_locked, const char *what,
+                         dsplus_nvs_status_t *out)
+{
+    uint8_t buf[DSPLUS_NVS_QUERY_LEN];
+    int set_rc;
+    int set_err;
+
+    if (!dev || !out)
+        return -1;
+
+    memset(out, 0, sizeof(*out));
+
+    if (!cal_ready(dev, what, NULL) || !cal_device_ok(dev, what, NULL))
+        return -1;
+
+    memset(buf, 0, sizeof(buf));
+    memcpy(buf, payload, (size_t)plen);
+
+    if (!feature_lock())
+        return -1;
+
+    errno = 0;
+    set_rc = dsplus_ugen_set_feature(dev, DSPLUS_NVS_REPORT_ID, buf, sizeof(buf));
+    set_err = errno;
+
+    if (set_rc >= 0)
+        sleep_ms(DSPLUS_NVS_SETTLE_MS);
+
+    feature_unlock();
+
+    DSPLUS_LOG("%s: SET_REPORT 0x%02X rc=%d errno=%d", what,
+               DSPLUS_NVS_REPORT_ID, set_rc, set_err);
+
+    if (set_rc < 0) {
+        DSPLUS_LOG("%s: failed before the status query (rc=%d errno=%d)",
+                   what, set_rc, set_err);
+        return -1;
+    }
+
+    if (dsplus_hid_read_nvs_status(dev, out) != 0) {
+        DSPLUS_LOG("%s: status query after the write failed", what);
+        return -1;
+    }
+
+    DSPLUS_LOG("%s: NVS now %s (0x%08X)", what,
+               out->locked ? "LOCKED" : "UNLOCKED", (unsigned)out->raw);
+
+    if (out->locked != want_locked) {
+        DSPLUS_LOG("%s: wanted %s, controller reports %s", what,
+                   want_locked ? "LOCKED" : "UNLOCKED",
+                   out->locked ? "LOCKED" : "UNLOCKED");
+        return -1;
+    }
+
+    return 0;
+}
+
+#endif /* DSPLUS_ENABLE_NVS_CAL */
+
+int dsplus_hid_nvs_unlock(dsplus_ugen_t *dev, dsplus_nvs_status_t *out)
+{
+#if !DSPLUS_ENABLE_NVS_CAL
+    (void)dev;
+    (void)out;
+    DSPLUS_LOG("NVS unlock: compiled out (DSPLUS_ENABLE_NVS_CAL 0)");
+    return -1;
+#else
+    /* {80 03 02 65 32 40 0C}: the diagnostic unlock sequence. */
+    static const uint8_t k_unlock[] = {
+        DSPLUS_NVS_REPORT_ID, 0x03, 0x02, 101, 50, 64, 12
+    };
+
+    return nvs_state_set(dev, k_unlock, (int)sizeof(k_unlock), false,
+                         "NVS unlock", out);
+#endif
+}
+
+int dsplus_hid_nvs_lock(dsplus_ugen_t *dev, dsplus_nvs_status_t *out)
+{
+#if !DSPLUS_ENABLE_NVS_CAL
+    (void)dev;
+    (void)out;
+    DSPLUS_LOG("NVS lock: compiled out (DSPLUS_ENABLE_NVS_CAL 0)");
+    return -1;
+#else
+    /* {80 03 01}: the diagnostic lock sequence. */
+    static const uint8_t k_lock[] = { DSPLUS_NVS_REPORT_ID, 0x03, 0x01 };
+
+    return nvs_state_set(dev, k_lock, (int)sizeof(k_lock), true,
+                         "NVS lock", out);
+#endif
+}
+
+int dsplus_hid_cal_step(dsplus_ugen_t *dev, uint8_t cmd, uint8_t target,
+                        dsplus_cal_result_t *res)
+{
+#if !DSPLUS_ENABLE_NVS_CAL
+    (void)dev;
+    (void)cmd;
+    (void)target;
+    if (res) {
+        memset(res, 0, sizeof(*res));
+        snprintf(res->msg, sizeof(res->msg), "%s",
+                 "hardware calibration compiled out of this build");
+    }
+    DSPLUS_LOG("cal 0x%02X: compiled out (DSPLUS_ENABLE_NVS_CAL 0)",
+               (unsigned)DSPLUS_CAL_REPORT_SET);
+    return -1;
+#else
+    uint8_t buf[DSPLUS_CAL_REPORT_LEN];
+    uint8_t rsp[DSPLUS_CAL_REPORT_LEN];
+    uint8_t expect;
+    int set_rc = -1;
+    int set_err = 0;
+    int get_rc = -1;
+    int get_err = 0;
+
+    if (!res)
+        return -1;
+
+    memset(res, 0, sizeof(*res));
+    snprintf(res->msg, sizeof(res->msg), "%s", "calibration not started");
+    res->set_rc = -1;
+    res->get_rc = -1;
+
+    if (!cal_ready(dev, "cal", res))
+        return -1;
+    if (!cal_device_ok(dev, "cal", res))
+        return -1;
+
+    memset(buf, 0, sizeof(buf));
+    buf[0] = DSPLUS_CAL_REPORT_SET;
+    buf[1] = cmd;
+    buf[2] = DSPLUS_CAL_DEV_STICKS;
+    buf[3] = target;
+
+    memset(rsp, 0, sizeof(rsp));
+
+    if (!feature_lock()) {
+        snprintf(res->msg, sizeof(res->msg), "%s",
+                 "feature channel busy, try again");
+        return -1;
+    }
+
+    errno = 0;
+    set_rc = dsplus_ugen_set_feature(dev, DSPLUS_CAL_REPORT_SET, buf,
+                                     sizeof(buf));
+    set_err = errno;
+
+    if (set_rc >= 0)
+        sleep_ms(DSPLUS_CAL_SETTLE_MS);
+
+    if (set_rc >= 0) {
+        errno = 0;
+        get_rc = dsplus_ugen_get_feature(dev, DSPLUS_CAL_REPORT_GET, rsp,
+                                         sizeof(rsp));
+        get_err = errno;
+    }
+
+    feature_unlock();
+
+    memcpy(res->raw, rsp, sizeof(res->raw));
+    res->set_rc = set_rc;
+    res->get_rc = get_rc;
+
+    DSPLUS_LOG("cal 0x82 cmd=%u target=%u set=%d get=%d rsp=%02X %02X %02X %02X %02X",
+               (unsigned)cmd, (unsigned)target, set_rc, get_rc,
+               rsp[0], rsp[1], rsp[2], rsp[3], rsp[4]);
+
+    if (set_rc < 0) {
+        snprintf(res->msg, sizeof(res->msg),
+                 "SET_REPORT 0x%02X failed (rc=%d errno=%d)",
+                 (unsigned)DSPLUS_CAL_REPORT_SET, set_rc, set_err);
+        return -1;
+    }
+
+    if (get_rc < 4) {
+        snprintf(res->msg, sizeof(res->msg),
+                 "GET_REPORT 0x%02X short (rc=%d errno=%d rsp=%02X %02X %02X %02X)",
+                 (unsigned)DSPLUS_CAL_REPORT_GET, get_rc, get_err,
+                 rsp[0], rsp[1], rsp[2], rsp[3]);
+        return -1;
+    }
+
+    if (rsp[0] != DSPLUS_CAL_REPORT_GET ||
+        rsp[1] != DSPLUS_CAL_DEV_STICKS || rsp[2] != target) {
+        snprintf(res->msg, sizeof(res->msg),
+                 "response mismatch: rsp=%02X %02X %02X %02X, wanted %02X %02X %02X xx",
+                 rsp[0], rsp[1], rsp[2], rsp[3],
+                 (unsigned)DSPLUS_CAL_REPORT_GET,
+                 (unsigned)DSPLUS_CAL_DEV_STICKS, (unsigned)target);
+        return -1;
+    }
+
+    /* STORE answers with 0x02 (stored), BEGIN and SAMPLE with 0x01 (taken). */
+    expect = (cmd == DSPLUS_CAL_CMD_STORE) ? 0x02 : 0x01;
+
+    if (rsp[3] != expect) {
+        snprintf(res->msg, sizeof(res->msg),
+                 "unexpected state rsp=%02X %02X %02X %02X, wanted state %02X",
+                 rsp[0], rsp[1], rsp[2], rsp[3], (unsigned)expect);
+        return -1;
+    }
+
+    res->ok = true;
+
+    if (cmd == DSPLUS_CAL_CMD_BEGIN)
+        snprintf(res->msg, sizeof(res->msg),
+                 "begin ok (target %u, rsp %02X %02X %02X %02X)",
+                 (unsigned)target, rsp[0], rsp[1], rsp[2], rsp[3]);
+    else if (cmd == DSPLUS_CAL_CMD_SAMPLE)
+        snprintf(res->msg, sizeof(res->msg),
+                 "sample ok (target %u, rsp %02X %02X %02X %02X)",
+                 (unsigned)target, rsp[0], rsp[1], rsp[2], rsp[3]);
+    else if (cmd == DSPLUS_CAL_CMD_STORE)
+        snprintf(res->msg, sizeof(res->msg),
+                 "stored ok (target %u, rsp %02X %02X %02X %02X)",
+                 (unsigned)target, rsp[0], rsp[1], rsp[2], rsp[3]);
+    else
+        snprintf(res->msg, sizeof(res->msg),
+                 "ok (cmd %u, target %u, rsp %02X %02X %02X %02X)",
+                 (unsigned)cmd, (unsigned)target,
+                 rsp[0], rsp[1], rsp[2], rsp[3]);
+
+    return 0;
 #endif
 }

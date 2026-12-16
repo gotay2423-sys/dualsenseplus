@@ -22,9 +22,12 @@
  * stalled client only ever blocks the server thread, which gives up after the
  * socket timeout and drops the connection.
  *
- * GUARDRAIL: this module reads and writes /data/dualsenseplus only. It never
- * talks to the controller, so there is no NVS traffic, no unlock opcode and
- * no calibration write reachable through the HTTP surface.
+ * GUARDRAIL: this module reads and writes /data/dualsenseplus user data plus
+ * the in-memory profile. The only controller traffic it can cause is Phase 3B
+ * hardware calibration: a request is validated here, queued, and executed by
+ * the input loop through the gated helpers in ds5_hid.c. Nothing is sent to
+ * the controller from this thread, and no calibration request exists unless
+ * DSPLUS_ENABLE_NVS_CAL is 1.
  */
 
 #ifndef DSPLUS_WEBUI_H
@@ -34,11 +37,26 @@
 #include <stdint.h>
 
 #include "dsplus_config.h"
+#include "ds5_hid.h"
 #include "profile.h"
 #include "transform.h"
 
 #define DSPLUS_WEBUI_PORT        8899
 #define DSPLUS_WEBUI_TIMEOUT_SEC 2
+
+/* Phase 3B: one guided hardware calibration request, queued by the HTTP side
+ * and executed by the input loop. The order matters: the UI drives the wizard
+ * as a sequence of these, never as one blocking call. */
+typedef enum {
+    DSPLUS_CAL_OP_NONE = 0,
+    DSPLUS_CAL_OP_CENTER_BEGIN,
+    DSPLUS_CAL_OP_CENTER_SAMPLE,
+    DSPLUS_CAL_OP_CENTER_FINISH,
+    DSPLUS_CAL_OP_RANGE_BEGIN,
+    DSPLUS_CAL_OP_RANGE_FINISH,
+    DSPLUS_CAL_OP_NVS_LOCK,
+    DSPLUS_CAL_OP_NVS_REFRESH
+} dsplus_cal_op_t;
 
 /* One snapshot of the live controller, filled by the input loop on every
  * parsed HID packet and copied whole under the shared lock. */
@@ -63,6 +81,19 @@ typedef struct {
 
     bool     edge_lb, edge_rb, edge_fn_l, edge_fn_r;
 
+    /* Read-only NVS lock state, filled once per connect from feature
+     * 0x80/0x81. valid=false means the query was disabled or failed. */
+    bool     nvs_valid;
+    bool     nvs_locked;
+    uint32_t nvs_raw;
+
+    /* Phase 3B hardware calibration status. cal_busy is true from the moment
+     * the input loop picks a request up until dsplus_webui_cal_done(). */
+    bool     cal_busy;
+    bool     cal_ok;
+    char     cal_stage[24];     /* "idle", "center", "range", "nvs"          */
+    char     cal_msg[96];
+
     uint64_t frames;
 } dsplus_telemetry_t;
 
@@ -84,5 +115,16 @@ void dsplus_webui_publish(const dsplus_transform_t *t,
 /* Apply anything the HTTP side queued: a slot switch or an edited profile.
  * Called from the input loop before the next transform pass. */
 void dsplus_webui_sync(dsplus_transform_t *t);
+
+/* Atomically pop one queued calibration request for the input loop. Returns
+ * false when nothing is pending; on success cal_busy is already true, so a
+ * second POST gets 409 instead of racing the first one. */
+bool dsplus_webui_take_cal(dsplus_cal_op_t *op_out, bool *permanent_out);
+
+/* Publish the outcome of the request taken above: clears cal_busy, stores the
+ * stage and message, and refreshes the NVS block when a status read happened.
+ * Called from the input loop only. */
+void dsplus_webui_cal_done(bool ok, const char *stage, const char *msg,
+                           const dsplus_nvs_status_t *nvs_opt);
 
 #endif /* DSPLUS_WEBUI_H */
