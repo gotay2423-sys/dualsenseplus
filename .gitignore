@@ -5,3 +5,5 @@ _refs/
 *.elf
 *.log
 klog.txt
+__pycache__/
+*.pyc

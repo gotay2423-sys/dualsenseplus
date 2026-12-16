@@ -253,8 +253,10 @@ static void tune_stick(const dsplus_stick_cfg_t *cfg, int centre_x,
                      (uint32_t)(usable - dz));
     int curved = apply_curve(cfg->curve, norm, cfg->curve_adj);
 
-    *out_x = clamp_u8(centre_x + (dx * curved) / (int)mag);
-    *out_y = clamp_u8(centre_y + (dy * curved) / (int)mag);
+    /* Always centred on the neutral axis: the profile's centre offset shifts
+     * the deadzone origin above, it must not shift where neutral lands. */
+    *out_x = clamp_u8(DSPLUS_STICK_CENTRE + (dx * curved) / (int)mag);
+    *out_y = clamp_u8(DSPLUS_STICK_CENTRE + (dy * curved) / (int)mag);
 }
 
 static uint8_t tune_trigger(const dsplus_trigger_cfg_t *cfg, uint8_t raw)
