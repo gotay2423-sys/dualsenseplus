@@ -168,6 +168,9 @@ void dsplus_transform_restart_baseline(dsplus_transform_t *t, uint64_t now_ms)
     t->hold_active = false;
     t->hold_consumed = false;
     t->combo_held = false;
+
+    t->fn_consumed = false;
+    t->fn_mask = 0;
 }
 
 static int average_or_centre(uint32_t sum, uint32_t count)
@@ -410,6 +413,56 @@ static bool update_profile_cycle(dsplus_transform_t *t,
     return true;
 }
 
+/* DualSense Edge instant slot: Fn + Triangle/Circle/Cross/Square maps to
+ * slot 1/2/3/4, the same order the L3 + R3 cycle walks. Only an Fn button the
+ * profile leaves unmapped may act as the modifier, so a remapped Fn still
+ * belongs to the game. The face bit is recorded in fn_mask and stripped from
+ * the frame by the caller, which is what keeps the shortcut invisible. */
+static bool update_edge_fn_shortcut(dsplus_transform_t *t,
+                                   const dsplus_input_t *in)
+{
+    bool fn_held = (in->fn1 && t->profile.remap[DSPLUS_BTN_EDGE_FN_L] < 0) ||
+                   (in->fn2 && t->profile.remap[DSPLUS_BTN_EDGE_FN_R] < 0);
+    int target_slot = -1;
+    uint32_t mask = 0;
+
+    if (in->triangle) {
+        target_slot = 0;
+        mask = DSPLUS_PAD_TRIANGLE;
+    } else if (in->circle) {
+        target_slot = 1;
+        mask = DSPLUS_PAD_CIRCLE;
+    } else if (in->cross) {
+        target_slot = 2;
+        mask = DSPLUS_PAD_CROSS;
+    } else if (in->square) {
+        target_slot = 3;
+        mask = DSPLUS_PAD_SQUARE;
+    }
+
+    if (!fn_held || target_slot < 0) {
+        t->fn_consumed = false;
+        t->fn_mask = 0;
+        return false;
+    }
+
+    t->fn_mask = mask;
+
+    /* One switch per press: the face button has to be released before the
+     * next shortcut is accepted, exactly like the L3 + R3 cycle. */
+    if (t->fn_consumed)
+        return false;
+
+    t->fn_consumed = true;
+
+    if (target_slot == t->slot)
+        return false;
+
+    dsplus_transform_load_profile(t, target_slot);
+    dsplus_profile_active_save(target_slot);
+    return true;
+}
+
 bool dsplus_transform_apply(dsplus_transform_t *t, const dsplus_input_t *in,
                             uint64_t now_ms, dsplus_pad_frame_t *out)
 {
@@ -426,6 +479,11 @@ bool dsplus_transform_apply(dsplus_transform_t *t, const dsplus_input_t *in,
      * new tuning is visible immediately rather than one report later. */
     profile_changed = update_profile_cycle(t, in, now_ms);
 
+    /* Edge Fn + face is the direct-jump equivalent; it only runs when the
+     * hold combo did not already switch this frame. */
+    if (!profile_changed)
+        profile_changed = update_edge_fn_shortcut(t, in);
+
     frame.l2_analog = tune_trigger(&t->profile.l2, in->l2);
     frame.r2_analog = tune_trigger(&t->profile.r2, in->r2);
 
@@ -440,6 +498,10 @@ bool dsplus_transform_apply(dsplus_transform_t *t, const dsplus_input_t *in,
     /* Never hand the cycling gesture to ShellUI or DebugMenu : CEX. */
     if (t->combo_held)
         frame.buttons &= ~(DSPLUS_PAD_L3 | DSPLUS_PAD_R3);
+
+    /* Same rule for the Edge shortcut's face button. */
+    if (t->fn_mask)
+        frame.buttons &= ~t->fn_mask;
 
     centre_x = (t->profile.ls.auto_drift ? t->rest_lx : DSPLUS_STICK_CENTRE) +
                t->profile.ls.center_x;

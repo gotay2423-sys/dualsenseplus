@@ -19,6 +19,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -421,6 +422,15 @@ static void run_calibration(dsplus_ugen_t *usb, dsplus_transform_t *transform,
 
         ok = dsplus_hid_cal_step(usb, DSPLUS_CAL_CMD_BEGIN, target, &res) == 0;
         snprintf(msg, sizeof(msg), "%s", res.msg);
+
+        /* A failed Begin after a permanent unlock must never leave NVS open:
+         * re-lock right here and say whether that worked. */
+        if (!ok && nvs_read) {
+            if (dsplus_hid_nvs_lock(usb, &nvs) == 0)
+                snprintf(msg, sizeof(msg), "%s, NVS re-locked", res.msg);
+            else
+                snprintf(msg, sizeof(msg), "%s, NVS re-lock FAILED", res.msg);
+        }
         break;
     }
 
@@ -529,6 +539,13 @@ int main(void)
     uint64_t last_idle_ms = 0;
     uint64_t frames = 0;
 
+    /* Input cadence: the IN endpoint is read natively (no artificial frame
+     * delay) and one measured-Hz line is logged per connection. */
+    int eagain_streak = 0;
+    bool rate_logged = false;
+    uint64_t rate_start_ms = 0;
+    uint64_t rate_start_frames = 0;
+
     memset(&usb, 0, sizeof(usb));
     usb.ctl_fd = usb.in_fd = usb.out_fd = -1;
 
@@ -576,6 +593,8 @@ int main(void)
                DSPLUS_DRIFT_SAMPLE_MS, DSPLUS_IDLE_SUBMIT_MS);
     DSPLUS_LOG("profile cycle combo: hold %s for %d ms (masked from pad output)",
                DSPLUS_PROFILE_COMBO_NAME, DSPLUS_PROFILE_HOLD_MS);
+    DSPLUS_LOG("edge shortcut: Fn + Triangle/Circle/Cross/Square jumps to slot "
+               "1/2/3/4 (face press masked from pad output)");
 
     if (dsplus_vpad_open() != 0) {
         DSPLUS_LOG("fatal: /dev/hid unavailable");
@@ -638,6 +657,13 @@ int main(void)
                     connected = true;
                     piped = false;
 
+                    /* Fresh session: no streak, and the rate window starts
+                     * again from this connect. */
+                    eagain_streak = 0;
+                    rate_logged = false;
+                    rate_start_ms = 0;
+                    rate_start_frames = 0;
+
                     dsplus_hid_reset();
                     log_banner(&usb, fw_text, sizeof(fw_text), &nvs);
 
@@ -684,6 +710,11 @@ int main(void)
             piped = false;
             last_scan_ms = 0;
             last_idle_ms = 0;
+
+            eagain_streak = 0;
+            rate_logged = false;
+            rate_start_ms = 0;
+            rate_start_frames = 0;
             submit_neutral();
             telemetry_idle(&tel);
             dsplus_webui_publish(&transform, &tel);
@@ -692,9 +723,31 @@ int main(void)
         }
 
         if (n == 0) {
-            sleep_ms(DSPLUS_FRAME_MS);
+            /* Nothing queued on the IN endpoint yet. Block in poll() until a
+             * report is ready or the timeout expires instead of sleeping a
+             * fixed frame: that is what lets the endpoint deliver at its own
+             * rate (~1000 Hz) instead of being throttled to DSPLUS_FRAME_MS.
+             * A long run of empty reads means ugen keeps waking us without
+             * data, so yield once to avoid spinning. */
+            struct pollfd pfd;
+
+            if (++eagain_streak >= 8) {
+                sleep_ms(1);
+                eagain_streak = 0;
+                continue;
+            }
+
+            pfd.fd = usb.in_fd;
+            pfd.events = POLLIN;
+            pfd.revents = 0;
+
+            if (poll(&pfd, 1, DSPLUS_INPUT_POLL_MS) == 0)
+                eagain_streak = 0;
             continue;
         }
+
+        /* Real data arrived, so the empty-read streak is over. */
+        eagain_streak = 0;
 
         if (n < DSPLUS_DS5_REPORT_LEN) {
             /* A short report at the USB boundary is not a usable frame. Yield
@@ -720,7 +773,22 @@ int main(void)
 
         if (!piped) {
             piped = true;
+            rate_start_ms = now;
+            rate_start_frames = frames;
             DSPLUS_LOG("piping input through the virtual pad");
+        }
+
+        /* One measured-rate line per connection, two seconds in: proof of the
+         * real endpoint cadence rather than an assumed one. */
+        if (piped && !rate_logged && now - rate_start_ms >= 2000) {
+            uint64_t elapsed = now - rate_start_ms;
+            uint64_t df = frames - rate_start_frames;
+            uint64_t hz = elapsed ? (df * 1000u) / elapsed : 0;
+
+            DSPLUS_LOG("measured input rate: %llu Hz (%llu frames in %llu ms)",
+                       (unsigned long long)hz, (unsigned long long)df,
+                       (unsigned long long)elapsed);
+            rate_logged = true;
         }
     }
 

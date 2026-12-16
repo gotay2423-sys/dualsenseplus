@@ -14,7 +14,9 @@
  *
  * Holding L3 + R3 for one second advances to the next profile, persists the
  * slot and logs it. Both clicks are masked out of the emitted frame for the
- * whole hold, so the gesture never reaches ShellUI or DebugMenu : CEX.
+ * whole hold, so the gesture never reaches ShellUI or DebugMenu : CEX. On a
+ * DualSense Edge an unmapped Fn button plus Triangle/Circle/Cross/Square jumps
+ * straight to slot 1/2/3/4, and that face press is masked the same way.
  *
  * No game code is touched, no libScePad entry point is patched.
  */
@@ -50,6 +52,12 @@ typedef struct {
     uint64_t hold_start_ms;
     bool     hold_consumed;     /* cycled once; wait for release            */
     bool     combo_held;        /* combo down on the frame being built      */
+
+    /* DualSense Edge only: Fn + face button jumps straight to a slot. The
+     * mask is the face bit to hide from this frame, so the shortcut never
+     * leaks a press to the game or to ShellUI. */
+    bool     fn_consumed;       /* switched once; wait for release          */
+    uint32_t fn_mask;           /* DSPLUS_PAD_* bits to strip from the frame */
 } dsplus_transform_t;
 
 /* Zero the state and load slot 0's built-in defaults. The caller then loads

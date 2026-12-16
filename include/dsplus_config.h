@@ -37,7 +37,8 @@
 
 /* ---- Timing */
 
-#define DSPLUS_FRAME_MS             4     /* ~250 Hz poll of the IN endpoint */
+#define DSPLUS_FRAME_MS             4     /* yield after a short/invalid report */
+#define DSPLUS_INPUT_POLL_MS        10    /* poll() timeout on the IN endpoint  */
 #define DSPLUS_SCAN_INTERVAL_MS     100   /* USB rescan while unplugged */
 
 /* While no controller is attached the virtual pad keeps reporting neutral
