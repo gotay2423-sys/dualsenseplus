@@ -4,13 +4,15 @@ Paste this file (or `HANDOFF.md` in the repo) into the next chat. It is written 
 
 ## Objective
 
-C ELF payload for **PS5 firmware 13.60** that (a) takes a USB DualSense away from Sony's
-driver through FreeBSD `ugen`, (b) reads identity/firmware/NVS lock state and, only through the
-gated Phase 3B wizard, writes the controller's stick calibration, and (c) forwards live,
-transformed input through a single persistent `/dev/hid` virtual pad.
-Phase 0 is hardware-confirmed. Phases 1-3 (1000 Hz poll, LEDs, NVS status, adaptive triggers,
-battery/mute, curve preview) are code-complete and build clean but have **not** run on
-hardware yet.
+C ELF payload for **PS5 firmware 13.60** that (a) owns **up to two USB DualSense /
+DualSense Edge controllers at once**, taking each away from Sony's driver through FreeBSD
+`ugen`, (b) reads identity/firmware/NVS lock state and, only through the gated Phase 3B
+wizard, writes the controller's stick calibration, and (c) forwards live, transformed input
+through **two persistent `/dev/hid` virtual pads**.
+
+Phase 0 is hardware-confirmed. Everything after it (1000 Hz poll, LEDs, NVS status, adaptive
+triggers, battery/mute, curve preview, chords/turbo/toggle, export/import, two players) is
+code-complete and builds clean but has **not** run on hardware yet.
 
 ## Hard rules (do not vary)
 
@@ -23,15 +25,18 @@ hardware yet.
   `Select-String -Path .\src\*.c,.\include\*.h -Pattern '0x82'` after every build.
 - **Never guess** ioctl numbers, struct layouts, or SDK symbol signatures. Verify in
   `C:\Users\gotay\ps5-payload-sdk\target\include` or a reference repo first; flag unverified fields.
+- The virtual-pad descriptor (168 B), the ioctl numbers and the `0xA0` report layout are shared
+  by both players and must stay byte-for-byte identical. Only the per-instance state is new.
 
 ## Paths
 
-- Project: `C:\Users\gotay\Projects\DualSensePlus+` (git repo; Step 2 landed as `51e82d1`)
+- Project: `C:\Users\gotay\Projects\DualSensePlus+` (git repo; power-user engine landed as
+  `23d0214`, two-player pass is the working tree on top of it)
 - SDK: `C:\Users\gotay\ps5-payload-sdk` (Windows-native port; `clang version 23.1.7`, target
   `x86_64-sie-ps5`; **no version metadata**, so any release-number claim is unverified)
 - LLVM tools: `C:\ps5llvm\bin` (`llvm-readobj`, `llvm-nm`, `llvm-strip`, `llvm-strings`)
 - make: `C:\Program Files (x86)\GnuWin32\bin\make.exe` (make 3.81, picks `sh.exe` as SHELL)
-- Python 3.13.14; PS5 payload listener on TCP 9021; FTP on 2121; klog on 3232
+- Python 3.13.14; PS5 payload listener on TCP 9021; FTP on 2121; klog on 3232; web UI on 8899
 
 ## Build — the three traps
 
@@ -44,14 +49,14 @@ hardware yet.
 3. Never pass `crt1.o` (→ `duplicate symbol: __crt_syscall`).
 
 ```
-make            # -> out/dualsenseplus.elf
-make strip      # -> out/dualsenseplus.stripped.elf
+make            # -> out/dualsenseplus.elf            (372,336 B, zero warnings)
+make strip      # -> out/dualsenseplus.stripped.elf   (214,344 B)
 make clean
 python3 send_payload.py out/dualsenseplus.elf --follow
 ```
 
-Current sizes: **340,472** (unstripped) / **197,968** (stripped). Shape: `SharedObject (0x3)`,
-`EM_X86_64`, `Entry 0x0`, empty `.init_array` — matches a reference build of `samples/hello_world`.
+Shape: `SharedObject (0x3)`, `EM_X86_64`, `Entry 0x0`, empty `.init_array` — matches a
+reference build of `samples/hello_world`.
 
 Link line, for reference:
 `-target x86_64-sie-ps5 -isysroot $S -isystem $S/target/include -L $S/target/lib
@@ -62,113 +67,136 @@ Link line, for reference:
 
 | Path | Role |
 | --- | --- |
-| `src/main.c` | banner, single-instance guard, connect/disconnect state machine, neutral idle frames |
+| `src/main.c` | two-pad runtime: per-pad context, scan/claim, both `pollfd`s, idle frames, calibration dispatch, single-instance guard, clean shutdown |
 | `src/dsplus_log.c` | klog + stdout + `/data` log fan-out, per-line flush |
-| `src/usb_ugen.c` | ugen scan, config-descriptor walk to the HID interface (class 0x03), driver query/detach/claim on that interface, interrupt endpoint open, `USB_DO_REQUEST` wrappers with `wIndex` = HID interface |
-| `src/ds5_hid.c` | report 0x01 parse (sticks, buttons, battery), feature 0x20 GET, read-only NVS status query (`0x80`/`0x81`, `DSPLUS_ENABLE_NVS_STATUS`), feature trylock + handle poisoning, Output report `0x02` (lightbar, player LEDs, L2/R2 adaptive triggers); Phase 3B calibration block (`0x82`/`0x83` + the `0x80` unlock/lock pair, `DSPLUS_ENABLE_NVS_CAL`) |
-| `src/profile.c` | four profile slots under `/data/dualsenseplus/profiles/`, defaults, clamped key=value load/save, active slug, per-trigger hardware mode (`l2/r2_trig_mode`, `_trig_start`, `_trig_strength`) |
-| `src/transform.c` | both-stick drift baseline, per-stick deadzone/outer/centre + six curves, per-trigger deadzone and hair snap, 18-source remap table, L3+R3 profile cycle and masking |
-| `src/vpad.c` | `/dev/hid` add/insert/del, single-registration guard |
-| `src/webui.c` | one pthread HTTP/1.1 server on `0.0.0.0:8899`, snapshot mutex, `/api/state`, `/api/select`, `/api/save`, `/api/reset`, `/api/calibrate` |
-| `include/webui.h` | telemetry struct, start/stop/publish/sync API, calibration op enum + take_cal/cal_done |
-| `include/webui_html.h` | the whole UI (HTML/CSS/JS, 40.7 KB) compiled in as one string |
-| `include/dsplus_config.h` | identity, paths, timings, `DSPLUS_LOG` macro |
-| `send_payload.py` | TCP sender, `--follow` streams payload stdout until Ctrl+C |
-| `README.md` | build/send/log docs, behaviour table, verification status |
+| `src/usb_ugen.c` | ugen scan, config-descriptor walk to the HID interface (class 0x03), driver query/detach/claim, interrupt endpoint open, `USB_DO_REQUEST` wrappers; `dsplus_ugen_open_excluding()` skips a node the other player owns |
+| `src/ds5_hid.c` | report 0x01 parse (sticks, buttons, battery), feature 0x20 GET, read-only NVS status query (`0x80`/`0x81`), feature trylock + handle poisoning, Output report `0x02` (lightbar, player LEDs, L2/R2 adaptive triggers); Phase 3B calibration block (`0x82`/`0x83` + the `0x80` unlock/lock pair) |
+| `src/profile.c` | four profile slots under `/data/dualsenseplus/profiles/`, defaults, clamped key=value load/save, `dsplus_profile_format()` (one formatter for files and `GET /api/export`), chords (`remap2_*`), `turbo_*`, `toggle_mask` |
+| `src/transform.c` | per-pad drift baseline, deadzone/outer/centre + six curves, trigger envelope, 18-source remap + chords, turbo, hold-toggle, L3+R3 cycle, Edge Fn+face shortcut; `persist_active` decides who may rewrite `active_profile` |
+| `src/vpad.c` | per-instance `/dev/hid` add/insert/del: every field lives in the caller's `dsplus_vpad_t`, so two pads never share a handle |
+| `src/webui.c` | one pthread HTTP/1.1 server on `0.0.0.0:8899`, per-pad telemetry snapshot, `/api/state`, `/api/pad`, `/api/select`, `/api/save`, `/api/reset`, `/api/export`, `/api/calibrate`, `/api/shutdown` |
+| `include/webui.h` | telemetry struct, `publish_pad`/`sync_pad`/`take_cal`/`cal_done` API, calibration op enum |
+| `include/webui_html.h` | the whole UI (HTML/CSS/JS, 60.1 KB) compiled in as one string, including the P1/P2 switcher |
+| `include/vpad.h` | `dsplus_vpad_t` (fd, handle, active, add_calls, report), `DSPLUS_VPAD_USER_P1/_P2` |
+| `include/dsplus_config.h` | identity, paths, timings, `DSPLUS_MAX_PADS 2`, `DSPLUS_LOG` macro |
+| `send_payload.py` | TCP sender; probes 8899 and POSTs `/api/shutdown` before uploading (`--no-stop` skips it), `--follow` streams payload stdout |
+| `README.md` | feature, build/send/log docs, behaviour table, verification status |
 
-## Phase 1A behaviour implemented
+## Two-player design (the current pass)
+
+1. **Per-pad context.** `main.c` keeps `dsplus_pad_ctx_t pads[DSPLUS_MAX_PADS]`, one per player:
+   `usb`, `transform`, `tel`, `vpad`, `connected`, `piped`, `vpad_tried`, `vpad_user`,
+   `frames`, `last_idle_ms`, `rate_start_ms`, `rate_start_frames`, `rate_logged`,
+   `eagain_streak`, `fw_text`, `tag` (`"p1"`/`"p2"`). Every former file-scope variable is one
+   of these now; nothing about pad 1 can touch pad 0.
+2. **Virtual pads.** Player 1 calls `dsplus_vpad_open()` at start-up and `vpad_provision()`
+   registers it immediately. Player 2's `vpad_provision()` runs on its first connect: open
+   `/dev/hid`, `HID_ADD_DEVICE` with user id **2**, and from then on the slot persists across
+   unplugs. `submit_frame()` is per pad and only re-registers that pad after
+   `DSPLUS_VPAD_MAX_FAILURES` consecutive failures.
+3. **Scan.** `try_connect_pad(pads, i)` calls `dsplus_ugen_open_excluding(&p->usb,
+   <other connected pad's usb.name>)`. The excluded node is `continue`d **before** the
+   prev-reject check, so it is never marked rejected and stays a candidate for its owner.
+4. **Loop.** Sync both pads from the web side, service one queued calibration op, idle-submit
+   neutral frames per disconnected pad, rescan every 100 ms, build `pfds[]` from connected
+   pads, drain **every** pad with `pad_read_once()` before blocking, then `poll()` only when
+   nothing yielded. `nfds == 0` → `sleep_ms(10)`. `eagain_streak` is per pad.
+5. **Active slot.** Only player 1 persists `active_profile` (`t->persist_active`), and
+   `POST /api/select` only calls `dsplus_profile_active_save()` when `view_pad == 0`. Player 2
+   starts on slot 0 and cycles freely.
+6. **Web side.** Both pads share `profiles[4]`; each has `pad_slots[pad]`, `pending_select[pad]`
+   and its own calibration queue. `build_state_json()` describes `view_pad` in every top-level
+   key it always had and appends `"pad"` + `"pads":[...]`. `POST /api/pad` only moves the view.
+   Save/reset set `pending_apply_mask` bits for every pad currently running that slot.
+
+## Behaviour implemented
 
 1. **Logging** — every `[DualSensePlus+]` line → klog, stdout (`setvbuf _IOLBF`),
-   `/data/dualsenseplus/dsplus.log` (mkdir 0777, truncate per launch, flush per line).
-2. **Profiles** — four `key=value` slots created on boot, `active_profile` remembers the
-   last one; load clamps every value so a hand edit cannot wedge the engine.
-3. **Cycle** — hold **L3 + R3 for 1 s** to advance the slot, persist it and log
-   `profile=<slot> (<name>)`. Both clicks are masked from every frame during the hold so
-   the gesture never reaches ShellUI or `DebugMenu : CEX`.
-3. **Persistent vpad** — registered once before any controller exists, never destroyed on
-   unplug; neutral centred frames every 50 ms while disconnected so the system never shows a
-   second slot or re-asks "Who's using this controller?". Re-register only after 25
-   consecutive failed inserts. Detach is *verified* via `USB_GET_IFACE_DRIVER` before/after,
-   with a warning if a driver is still bound.
-4. **Single instance** — pid in `/data/dualsenseplus/dsplus.pid`; a second copy SIGTERMs the
+   `/data/dualsenseplus/dsplus.log` (mkdir 0777, truncate per launch, flush per line). Lines
+   that belong to a controller carry a `p1 `/`p2 ` prefix, including the drift-baseline line.
+2. **Profiles** — four `key=value` slots created on boot, `active_profile` remembers player 1's
+   last slot; load clamps every value so a hand edit cannot wedge the engine.
+3. **Cycle** — hold **L3 + R3 for 1 s** on a pad to advance that pad's slot and log
+   `p1 profile=<slot> (<name>)`. Both clicks are masked from every frame during the hold so
+   the gesture never reaches ShellUI or `DebugMenu : CEX`. Edge **Fn + Triangle/Circle/Cross/
+   Square** jumps straight to slot 1/2/3/4 and masks the face press.
+4. **Persistent vpads** — player 1 before any controller exists, player 2 on first connect;
+   neither is destroyed on unplug. Neutral centred frames every 50 ms while a pad is away.
+   Detach is *verified* via `USB_GET_IFACE_DRIVER` before/after, with a warning if a driver is
+   still bound.
+5. **Single instance** — pid in `/data/dualsenseplus/dsplus.pid`; a second copy SIGTERMs the
    old one, waits 2 s, then takes over or exits. Removed on clean shutdown.
 
-## Phase 1B behaviour implemented (local web UI)
+## Local web UI
 
-1. **Server** — `src/webui.c` creates one `pthread` running a hand-written HTTP/1.1
-   server on `0.0.0.0:8899` (`SO_REUSEADDR`, 2 s `SO_RCVTIMEO`/`SO_SNDTIMEO`,
-   `poll()` for 200 ms so a stop request is seen promptly, `Connection: close` per
-   request, one connection at a time). A bind failure only logs and disables the UI.
-2. **Isolation** — the USB -> transform -> `/dev/hid` loop never touches a socket.
-   It calls `dsplus_webui_sync()` at the top of each pass and `dsplus_webui_publish()`
-   after each frame; both take the shared `pthread_mutex_t`, copy a small struct and
-   release it, so the input loop can wait at most microseconds. A stalled phone only
-   blocks the server thread, and only for the 2 s socket timeout.
-3. **Endpoints** — `GET /` (embedded page), `GET /api/state` (telemetry + all four
-   profiles as one JSON document), `POST /api/select` (`slot=`), `POST /api/save`
-   (`slot=` plus the exact `key=value` lines the `.cfg` files use), `POST /api/reset`
-   (`slot=`). Save and reset reuse `profile.c`'s parser through
+1. **Server** — one `pthread` running a hand-written HTTP/1.1 server on `0.0.0.0:8899`
+   (`SO_REUSEADDR`, 2 s `SO_RCVTIMEO`/`SO_SNDTIMEO`, `poll()` for 200 ms so a stop request is
+   seen promptly, `Connection: close` per request, one connection at a time). A bind failure
+   only logs and disables the UI.
+2. **Isolation** — the USB → transform → `/dev/hid` loop never touches a socket. It calls
+   `dsplus_webui_sync_pad()` at the top of each pass and `dsplus_webui_publish_pad()` after
+   each frame; both copy a small struct under the mutex.
+3. **Endpoints** — `GET /` (embedded page), `GET /api/state`, `GET /api/export?slot=`,
+   `POST /api/pad` (`pad=0|1`), `POST /api/select` (`slot=`), `POST /api/save` (`slot=` plus
+   the exact `key=value` lines), `POST /api/reset` (`slot=`), `POST /api/calibrate`, and
+   `POST /api/shutdown`. Save/reset reuse `profile.c`'s parser through
    `dsplus_profile_apply_text()`; there is no second config format and no JSON parser.
-4. **UI** — one compiled-in document (`include/webui_html.h`), dark, mobile-first,
-   sticky header with a Connected/Disconnected pill (model, firmware, VID:PID) and four
-   tabs that follow hardware L3+R3 switches; two canvases polled every 120 ms with
-   inner/outer deadzone rings, dim raw dot, bright transformed dot, drift coordinates,
-   L2/R2 bars, Edge LB/RB/FnL/FnR state, battery percentage/state and a MUTE flag; a live
-   response-curve graph per stick that follows the unsaved sliders; full tuning form per slot
-   plus Apply & Save and Reset Slot with an inline toast.
-5. **Threading rules** — `dsplus_profile_load()` has a `static` scratch buffer, so only
-   the input thread ever calls it; the web thread loads all four slots once *before* it
-   starts, and save/reset work on stack copies. `dsplus_webui_publish()` refuses to
-   mirror the transform's profile or slot while a web-side change is still queued, so a
-   save cannot be clobbered by the next frame.
+4. **UI** — one compiled-in document, dark, mobile-first. A **P1/P2 switcher** above the
+   profile tabs shows a dot plus model and slot per player (`Disconnected` when its slot has no
+   controller); clicking it posts `/api/pad`, drops the unsaved form copy, bumps `pollGen` and
+   force-polls so the page rebuilds from the other player's state. Then both stick canvases
+   every 120 ms with inner/outer rings, dim raw dot, bright transformed dot, drift coordinates,
+   L2/R2 bars, Edge LB/RB/FnL/FnR, battery, mute, lightbar colour, a live response-curve graph
+   per stick, the full tuning form per slot, chord/turbo/toggle controls, Export/Import, the
+   calibration wizard and a Stop button.
+5. **Threading rules** — `dsplus_profile_load()` has a `static` scratch buffer, so only the
+   input thread ever calls it; the web thread loads all four slots once *before* it starts, and
+   save/reset work on stack copies. `publish_pad()` refuses to mirror a pad's profile or slot
+   while that pad has a web-side change queued.
 
 `0x82`, NVS unlock and calibration writes exist only in the Phase 3B block: `POST
 /api/calibrate` validates `op`, refuses a disconnected controller or any PID other than
 `054C:0CE6` with 400, answers 409 while a step is in flight, and rejects `permanent=1`
-without `confirm=YES`. The HTTP thread never touches the controller — it queues one op and
-the input loop runs it, unlocks NVS only for a permanent Begin, and always re-locks after a
-Finish even when the store failed. Otherwise the HTTP surface can only read and write
-`/data/dualsenseplus` plus the in-memory profile.
+without `confirm=YES`. The HTTP thread never touches the controller — it queues one op for one
+pad and the input loop runs it, unlocks NVS only for a permanent Begin, and always re-locks
+after a Finish even when the store failed.
 
-## Phase 2 / 3A / 3B (code-complete, build clean)
+## Phase 2 / 3A / 3B
 
 1. **Phase 2 LEDs** — `ep3` Output report `0x02` on the same interrupt endpoint: lightbar RGB
-   plus the player-LED mask, pushed once per slot/profile change and on connect (`poll()` at
-   1000 Hz untouched).
+   plus the player-LED mask, pushed once per slot/profile change and on connect.
 2. **Phase 3A NVS status** — read-only `0x80`/`0x81` lock query once per connect, surfaced as
    `nvs:{valid,locked,raw}` in `/api/state` and as a badge in the UI. No write.
-3. **Phase 3B calibration** — guided centre/range wizard in the UI driving `0x82`/`0x83`.
-   Temporary mode writes RAM only (reverts on unplug); permanent mode unlocks NVS for the
-   Begin/Finish step, stores, and always re-locks. Requires the UI acknowledgement *and*
-   `confirm=YES`. Standard DualSense only (`054C:0CE6`); the Edge is refused. A successful
-   store restarts the software drift baseline so the live canvases match the new centre.
-   See "Still needs a live PS5" for what is not yet confirmed.
-4. **Adaptive triggers (Step 2)** — per-profile L2/R2 hardware modes `OFF`, `HAIR_WALL`,
-   `CLICK_STOP`, `RIGID` (`dsplus_trig_mode_t`), each with a stop zone `0..9` and force `1..8`.
-   The effect travels in the *same* Output report `0x02` as the lightbar, so a slot change
-   updates lights and both trigger blocks in one interrupt transfer. `OFF` writes the `0x05`
-   "no effect" block, which deliberately clears whatever a game left behind.
-5. **Battery and mute (Step 3)** — input report byte 53: low nibble = fuel level, high nibble
-   = charge state (`0` discharging, `1` charging, `2` full, anything else "unknown"). Surfaced
-   as `battery:{pct,state}` plus `mute` in `/api/state` and in the UI header line
-   (`Batt 82%`, `Batt 82% (Chg)`, `Batt 100% (Full)`, `Batt ?`, plus ` / MUTE`).
-6. **Curve preview (Step 3)** — a canvas under each stick's curve controls redraws instantly
-   from the *unsaved form values*: deadzone band, outer-clamp band, dashed linear reference,
-   the composite transfer curve, and a live dot showing where the thumb currently sits on it.
-   The JS evaluator mirrors `apply_curve()` in `src/transform.c` (same six shapes, same +/-5
-   QUICK/PRECISE blend), so what the graph shows is what the engine will output.
+3. **Phase 3B calibration** — guided centre/range wizard driving `0x82`/`0x83`. Temporary mode
+   writes RAM only (reverts on unplug); permanent mode unlocks NVS for the Begin/Finish step,
+   stores, and always re-locks. Standard DualSense only. A successful store restarts that
+   pad's software drift baseline.
+4. **Adaptive triggers** — per-profile L2/R2 hardware modes `OFF`, `HAIR_WALL`, `CLICK_STOP`,
+   `RIGID`, each with a stop zone `0..9` and force `1..8`, sent in the *same* Output report
+   `0x02` as the lightbar. `OFF` writes the `0x05` "no effect" block.
+5. **Battery and mute** — input report byte 53: low nibble = fuel level, high nibble = charge
+   state (`0` discharging, `1` charging, `2` full). `battery:{pct,state}` plus `mute`.
+6. **Curve preview** — a canvas under each stick's curve controls redraws from the *unsaved*
+   form values, mirroring `apply_curve()` in `src/transform.c`.
+7. **Power-user engine** — chords (`remap2_*`, a second destination per source), turbo
+   (`turbo_mask`, `turbo_hz`), hold-toggle (`toggle_mask`), all applied after remapping.
+   Latch and previous-button word are reset on init, on profile load and on baseline restart.
+8. **Export / import** — `GET /api/export` renders a slot through `dsplus_profile_format()`
+   (the same function the file saver uses); the UI downloads it, and Import strips any `slot=`
+   line and posts the file through `/api/save`.
 
 ## Verified constants (hard-won — do not re-derive)
 
 - `/dev/hid`: `HID_ADD_DEVICE 0xC018482A`, `HID_INSERT_DATA 0x8018482C`,
   `HID_DEL_DEVICE 0x80104850`; cmds `ADD 3`, `DEL 5`.
-- vdev descriptor 168 B: proto off `0x00` = 3, user off `0x1C`, class off `0x20` = 1; user `1`.
+- vdev descriptor 168 B: proto off `0x00` = 3, user off `0x1C`, class off `0x20` = 1; user
+  `1` for player 1, `2` for player 2.
 - vpad report `0xA0` packed: buttons `0x0C`, sticks `0x10`–`0x13`, l2 `0x14`, r2 `0x15`,
   active `0x17`, floats `0x78`.
 - DS5 input report `0x01` = 64 B: lx1 ly2 rx3 ry4 l2 5 r2 6 seq 7 buttons[0..3] 8..11, hat low
   nibble, square b4/cross b5/circle b6/triangle b7, PS b0/touchpad b1/**mute b2**, Edge FN b4/b5.
   **Byte 53 = battery:** low nibble 0..10 fuel level, high nibble 0 discharging / 1 charging /
-  2 full (anything else = unknown). Percentage is `level*10+5`, capped at 100.
+  2 full. Percentage is `level*10+5`, capped at 100.
 - Output report `0x02` (Interrupt OUT, 48 B): id 0, valid0 1, valid1 2, valid2 39, lightbar setup
   42, player LEDs 44, RGB 45/46/47. Valid1 bits: lightbar `0x04`, player `0x10`; valid2 setup
   `0x01`. Adaptive triggers: valid0 right `0x04` / left `0x08`; 11-byte blocks at **R=11, L=22**.
@@ -190,59 +218,57 @@ Finish even when the store failed. Otherwise the HTTP surface can only read and 
 
 ## Still needs a live PS5 (13.60)
 
-- Does keeping the pad registered + neutral frames really stop the controller picker returning?
-- The six curves are integer approximations of the Edge's response shapes, not firmware tables:
-  confirm each reads sensibly on hardware before trusting `curve_adj` trims.
+- **Two players:** that two controllers behind two virtual pads are assigned as players 1 and 2,
+  that they are independent (one unplug does not disturb the other), and that player 2's slot
+  survives its first unplug.
+- Does keeping each pad registered + neutral frames really stop the controller picker returning?
+- The six curves are integer approximations of the Edge's response shapes, not firmware tables.
 - Payloads may all share one pid inside the payload host → pid guard reports that it cannot
   distinguish instances instead of guessing.
 - `USB_DO_REQUEST` on a claimed HID interface; SET_REPORT carrying the report-id byte
   (`80 03 03` with id in `wValue` — if rejected, send `03 03`, 2-byte length); no BT `0x53` CRC
   over USB; `0x81` latency vs the 40 ms settle; vpad `active`/`orient_w` acceptance; stick Y
-  direction (`src/transform.c`, tune_stick) if inverted; Edge paddles/FN remap sources stay
-  at `none` until a report is confirmed to carry them.
+  direction (`src/transform.c`, tune_stick) if inverted.
 - Web UI: confirm `socket`/`bind`/`accept`/`poll`/`pthread_create` really are serviced by
-  `libkernel_web.so` on 13.60 (they are `U` in the ELF and came only from that stub), that the
-  payload host's network namespace is reachable on 8899 from a phone, and that a browser
-  disconnect never disturbs the input loop.
+  `libkernel_web.so` on 13.60, that the payload host is reachable on 8899 from a phone, and that
+  a browser disconnect never disturbs the input loop.
 - Calibration (Phase 3B): the `0x82`/`0x83` payload layout and the `rsp[3]` state byte are the
-  diagnostic shape, not a Sony-documented one — read the `cal 0x82 cmd=.. rsp=..` log line for
-  every step. Confirm the `{80 03 02 65 32 40 0C}` unlock is accepted on 13.60, that a
-  temporary centre-only run visibly moves the resting dot afterwards, and that Finish always
-  leaves the badge at LOCKED.
-- Adaptive triggers: the `0x21`/`0x25` block layouts are the community-verified shape, not
-  Sony-documented. The `output 0x02: ... L2=MODE(start,strength) R2=...` log line prints what
-  was sent; confirm on hardware that `HAIR_WALL`/`CLICK_STOP`/`RIGID` feel distinct, that
-  `OFF` really releases a game's effect, and that a slot switch does not need a re-plug.
-- Battery: byte 53 as specified gives a plausible percentage on a charged and a low pack;
-  if it reads a constant `Batt ?`, this offset is the first thing to re-check. Mute is read
-  from button byte 2 bit 2 and should follow the physical mute button.
+  diagnostic shape, not Sony-documented. Read the `p1 cal 0x82 cmd=.. rsp=..` line for every
+  step. Confirm the unlock is accepted on 13.60 and that Finish always leaves NVS LOCKED.
+- Adaptive triggers: the `0x21`/`0x25` block layouts are community-verified, not Sony-documented.
+  Confirm the three modes feel distinct and `OFF` releases a game's effect.
+- Battery byte 53 and mute bit 2: confirm a plausible percentage and that mute follows the
+  physical button.
+- Turbo/chord/toggle: confirm on hardware that `turbo_hz` reads as a real rapid fire and that a
+  latch never sticks after a slot switch.
 
 ## Known quirks (benign, investigated)
 
 - `llvm-readobj` warns `invalid PT_DYNAMIC size`. A 20-line `printf`+`mkdir` payload built with
   the same flags warns identically → Prospero link layout, not this code.
-- `sceKernelDebugOutText` is exported by `libkernel*.so` but declared in **no** header; not used
-  (would require inventing a prototype). klog + log file cover it.
+- `sceKernelDebugOutText` is exported by `libkernel*.so` but declared in **no** header; not used.
 - Em dashes were normalized to ASCII in `.c`/`.h` to keep sources pure ASCII.
 - `target/lib/*.so` are NID alias stubs (all symbols at one address) — good for existence checks
   via `llvm-nm --defined-only`, useless for addresses.
+- `dsplus_webui_is_listening()` is kept but unused; hot-redeploy takeover is driven by
+  `send_payload.py`'s loopback probe of port 8899, not by that helper.
 
 ## Where to start next
 
-1. Flash `out/dualsenseplus.elf` with `send_payload.py --follow`, confirm the new banner and the
-   `feature 0x20/0x80/0x81` return codes.
-2. Open `http://<payload-host>:8899/`, run a **temporary** centre calibration first (Start
-   Center, Sample Center with hands off, Finish Center) and read the `cal 0x82 ...` log lines;
-   only then try a permanent run, and confirm the badge returns to NVS LOCKED.
-2. Pull `/data/dualsenseplus/dsplus.log` over FTP to confirm the mirror works.
-3. Unplug/replug and watch for "no new slot registered" and the picker staying away.
-4. Hold L3 + R3 for 1 s: confirm `profile=1 (FPS Crisp)` and that Cross/Circle stay untouched
-   until slot 3, which swaps them; verify the clicks never reach ShellUI or `DebugMenu : CEX`.
-5. Edit `profile_1.cfg` (e.g. `rs_curve=STEADY`), replug, confirm the log shows the new value.
-6. Send the ELF twice and confirm the pid guard takes over instead of creating a second pad.
-7. Step 2 check: switch to slot 1 (`FPS Crisp`, L2 `HAIR_WALL` / R2 `CLICK_STOP`), feel both
-   triggers, then set a trigger to `OFF` in the UI and confirm the game's own effect returns.
-   Every push logs `output 0x02: rc=0 ... L2=... R2=...`.
-8. Step 3 check: watch the header show `Batt <n>%` (and `(Chg)` with the cable in), press mute
-   and see ` / MUTE` appear; drag deadzone/curve sliders and confirm the graph under the stick
-   redraws before saving.
+1. Flash `out/dualsenseplus.elf` with `send_payload.py --follow`, confirm the two `p1`/`p2`
+   profile lines and the `p1 virtual pad registered (user 1, handle 0)` line.
+2. Plug one controller: confirm the `p1` banner, `feature 0x20`, and `p1 measured input rate`.
+   Plug a second: confirm `p2 virtual pad registered (user 2, ...)` and that `p1` keeps running.
+3. Open `http://<payload-host>:8899/`, switch to **P2** in the pad bar, and confirm the page
+   shows that controller's telemetry and slot while P1 keeps playing.
+4. Pull P2's cable: confirm P2 goes `Disconnected` in the UI, its pad stays registered and
+   neutral, and P1 is unaffected. Re-plug and confirm no second slot is added.
+5. Run a **temporary** centre calibration on P1 first (Start Center, Sample Center hands off,
+   Finish Center) and read the `p1 cal 0x82 ...` lines; only then a permanent run, confirming
+   the badge returns to NVS LOCKED.
+6. Hold L3 + R3 for 1 s on P2: confirm `p2 profile=1 (FPS Crisp)` and that `active_profile`
+   still holds P1's slot after a restart.
+7. Export slot 1 from the UI, edit `rs_curve=STEADY`, import it back, and confirm the log shows
+   the new value after the next apply.
+8. Stop from the UI Stop button, then send the ELF again and confirm the new copy takes over
+   with no "another instance owns the controller" exit.

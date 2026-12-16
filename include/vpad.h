@@ -8,6 +8,11 @@
  * Magic numbers, the 168-byte device descriptor offsets, the 0xA0-byte report
  * layout and the request struct shapes are verified against AnyController and
  * FGG-XSense, which agree byte for byte. Nothing here is guessed.
+ *
+ * One instance per pad: P1 is created at start-up and never removed, P2 only
+ * after a second controller shows up. They share the ioctl numbers but keep
+ * their own /dev/hid fd, kernel handle and report buffer, so a failure or a
+ * re-register on one pad can never disturb the other.
  */
 
 #ifndef DSPLUS_VPAD_H
@@ -30,8 +35,11 @@
 #define DSPLUS_VDEV_PROTO       3   /* DualSense */
 #define DSPLUS_VDEV_CLASS_PAD   1
 
-/* User id the virtual pad is registered under; verified on hardware. */
-#define DSPLUS_VPAD_USER        1
+/* User ids the virtual pads are registered under; verified on hardware.
+ * Keeping P2 on its own id makes the system's user picker name both pads. */
+#define DSPLUS_VPAD_USER_P1     1
+#define DSPLUS_VPAD_USER_P2     2
+#define DSPLUS_VPAD_USER        DSPLUS_VPAD_USER_P1
 
 /* Request taken by HID_ADD_DEVICE and HID_INSERT_DATA. */
 typedef struct {
@@ -75,6 +83,16 @@ typedef struct __attribute__((packed)) {
 _Static_assert(sizeof(dsplus_vpad_report_t) == 0xA0,
                "kernel reads a 0xA0-byte report");
 
+/* One registered virtual DualSense. Zero it with dsplus_vpad_init() before
+ * first use; every other call takes the instance it should act on. */
+typedef struct {
+    int      fd;        /* /dev/hid for this pad, -1 when not opened      */
+    int32_t  handle;    /* kernel device handle from HID_ADD_DEVICE      */
+    bool     active;    /* registered with the kernel right now          */
+    int      add_calls; /* HID_ADD_DEVICE attempts, kept across re-adds  */
+    dsplus_vpad_report_t report;
+} dsplus_vpad_t;
+
 /* SCE_PAD_BUTTON_* bits, as carried in the report's button word. */
 #define DSPLUS_PAD_L3        0x00000002u
 #define DSPLUS_PAD_R3        0x00000004u
@@ -106,24 +124,27 @@ typedef struct {
     uint8_t  r2_analog;
 } dsplus_pad_frame_t;
 
-/* Open /dev/hid. Returns 0 on success. */
-int dsplus_vpad_open(void);
+/* Zero the instance: no fd, no handle, not active. */
+void dsplus_vpad_init(dsplus_vpad_t *vp);
+
+/* Open this pad's /dev/hid. Returns 0 on success. */
+int dsplus_vpad_open(dsplus_vpad_t *vp);
 
 /* Register a virtual DualSense owned by user_id. Returns 0 on success. */
-int dsplus_vpad_create(uint32_t user_id);
+int dsplus_vpad_create(dsplus_vpad_t *vp, uint32_t user_id);
 
-/* True while a pad is registered with the kernel. */
-bool dsplus_vpad_is_active(void);
+/* True while this pad is registered with the kernel. */
+bool dsplus_vpad_is_active(const dsplus_vpad_t *vp);
 
 /* Submit one frame. Returns 0 on success; a failure means the kernel dropped
  * the pad and the caller should recreate it. */
-int dsplus_vpad_submit(const dsplus_pad_frame_t *frame);
+int dsplus_vpad_submit(dsplus_vpad_t *vp, const dsplus_pad_frame_t *frame);
 
-/* Remove the virtual pad. A pad left registered outlives the payload, so this
+/* Remove this virtual pad. A pad left registered outlives the payload, so this
  * runs on every exit path including SIGTERM. */
-void dsplus_vpad_destroy(void);
+void dsplus_vpad_destroy(dsplus_vpad_t *vp);
 
-/* Remove the pad (if any) and close /dev/hid. */
-void dsplus_vpad_close(void);
+/* Remove the pad (if any) and close this pad's /dev/hid. */
+void dsplus_vpad_close(dsplus_vpad_t *vp);
 
 #endif /* DSPLUS_VPAD_H */

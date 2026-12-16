@@ -8,7 +8,7 @@
  * Design constraints that shaped this file:
  *
  *   - The USB read -> transform -> /dev/hid loop must never wait on a socket.
- *     It only ever calls dsplus_webui_publish()/dsplus_webui_sync(), which
+ *     It only ever calls dsplus_webui_publish_pad()/dsplus_webui_sync_pad(), which
  *     take a mutex and memcpy a small snapshot: no I/O, no allocation, no
  *     lock held across a syscall.
  *   - A stalled browser cannot wedge the server: every accepted socket gets
@@ -51,18 +51,33 @@
 typedef struct {
     pthread_mutex_t    lock;
 
-    dsplus_telemetry_t tel;
+    /* One telemetry snapshot per pad; the HTTP side always reads the pad the
+     * browser selected (view_pad). */
+    dsplus_telemetry_t tel[DSPLUS_MAX_PADS];
+
+    /* All four profile slots are shared: either pad may run any of them. */
     dsplus_profile_t   profiles[DSPLUS_PROFILE_SLOTS];
+
+    /* The slot each pad is running right now, so a save of that slot reaches
+     * the right transform even when the other pad runs a different one. */
+    int                pad_slots[DSPLUS_MAX_PADS];
+
+    /* The persisted startup slot belongs to player 1. */
     int                active_slot;
 
-    /* Queued by the HTTP thread, applied by the input loop. -1 means none. */
-    int                pending_select;
-    int                pending_apply;
+    /* Pad the browser is looking at; 0 until POST /api/pad says otherwise. */
+    int                view_pad;
 
-    /* Phase 3B: at most one calibration request may be in flight. The HTTP
-     * side only ever fills these in, the input loop only ever takes them. */
-    dsplus_cal_op_t    pending_cal;
-    bool               pending_cal_permanent;
+    /* Queued by the HTTP thread, applied by the input loop. -1 means none. */
+    int                pending_select[DSPLUS_MAX_PADS];
+
+    /* Bits of pads whose running slot was saved and needs a reload. */
+    uint32_t           pending_apply_mask;
+
+    /* Phase 3B: at most one calibration request per pad may be in flight. The
+     * HTTP side only ever fills these in, the input loop only ever takes. */
+    dsplus_cal_op_t    pending_cal[DSPLUS_MAX_PADS];
+    bool               pending_cal_permanent[DSPLUS_MAX_PADS];
 } dsplus_webui_state_t;
 
 static dsplus_webui_state_t g_state;
@@ -402,17 +417,27 @@ static size_t json_profile(char *out, size_t cap, size_t len, int slot,
 
 /* One poll from the UI renders everything, so telemetry and all four slots
  * travel together. The snapshot is copied out under the lock and formatted
- * after it is released. */
+ * after it is released. Top-level keys describe the pad the browser selected
+ * (view_pad) and stay exactly what they were before two-player support; the
+ * pads array is what the player switcher draws. */
 static size_t build_state_json(char *out, size_t cap)
 {
     dsplus_telemetry_t tel;
+    dsplus_telemetry_t pad_tel[DSPLUS_MAX_PADS];
     dsplus_profile_t   prof[DSPLUS_PROFILE_SLOTS];
+    int slots[DSPLUS_MAX_PADS];
     int active;
+    int view;
 
     pthread_mutex_lock(&g_state.lock);
-    tel = g_state.tel;
+    view = g_state.view_pad;
+    if (view < 0 || view >= DSPLUS_MAX_PADS)
+        view = 0;
+    tel = g_state.tel[view];
+    memcpy(pad_tel, g_state.tel, sizeof(pad_tel));
     memcpy(prof, g_state.profiles, sizeof(prof));
-    active = g_state.active_slot;
+    memcpy(slots, g_state.pad_slots, sizeof(slots));
+    active = slots[view];
     pthread_mutex_unlock(&g_state.lock);
 
     size_t len = 0;
@@ -487,6 +512,22 @@ static size_t build_state_json(char *out, size_t cap)
     len = jadd(out, cap, len, "\"profiles\":[");
     for (int slot = 0; slot < DSPLUS_PROFILE_SLOTS; slot++)
         len = json_profile(out, cap, len, slot, &prof[slot]);
+
+    /* Player switcher: which pad this document describes plus one compact
+     * entry per pad. model/firmware are fixed firmware-facing strings, so no
+     * escaping is needed. */
+    len = jadd(out, cap, len, "],\"pad\":%d,\"pads\":[", view);
+
+    for (int pad = 0; pad < DSPLUS_MAX_PADS; pad++) {
+        len = jadd(out, cap, len,
+                   "%s{\"pad\":%d,\"connected\":%s,\"model\":\"%s\","
+                   "\"firmware\":\"%s\",\"active\":%d,\"frames\":%llu}",
+                   pad ? "," : "", pad,
+                   pad_tel[pad].connected ? "true" : "false",
+                   pad_tel[pad].model, pad_tel[pad].firmware,
+                   slots[pad], (unsigned long long)pad_tel[pad].frames);
+    }
+
     len = jadd(out, cap, len, "]}");
 
     return len;
@@ -517,7 +558,10 @@ static void handle_export(int fd, const char *query)
 
     if (query_slot(query, &slot) != 0) {
         pthread_mutex_lock(&g_state.lock);
-        slot = g_state.active_slot;
+        int view = g_state.view_pad;
+        if (view < 0 || view >= DSPLUS_MAX_PADS)
+            view = 0;
+        slot = g_state.pad_slots[view];
         pthread_mutex_unlock(&g_state.lock);
     }
 
@@ -539,6 +583,7 @@ static void handle_select(int fd, int blen, const char *query,
                           const dsplus_req_ctx_t *ctx)
 {
     int slot;
+    int view;
 
     if (body_slot(g_body, blen, query, &slot) != 0) {
         log_400(ctx, "slot must be 0..3");
@@ -546,14 +591,49 @@ static void handle_select(int fd, int blen, const char *query,
         return;
     }
 
+    pthread_mutex_lock(&g_state.lock);
+    view = g_state.view_pad;
+    if (view < 0 || view >= DSPLUS_MAX_PADS)
+        view = 0;
+    g_state.pending_select[view] = slot;
+    g_state.pad_slots[view] = slot;
+    if (view == 0)
+        g_state.active_slot = slot;
+    pthread_mutex_unlock(&g_state.lock);
+
     /* Persist first: if /data refuses the write the switch still happens in
      * memory and the UI reports success on the live state, which is what the
-     * user sees; the file is only the carry-over between launches. */
-    dsplus_profile_active_save(slot);
+     * user sees; the file is only the carry-over between launches. Player 2
+     * never rewrites it, so the next launch still comes up as player 1. */
+    if (view == 0)
+        dsplus_profile_active_save(slot);
+
+    respond_json(fd, 200, "OK", k_ok_true);
+}
+
+/* POST /api/pad: pick which controller the page is looking at. Purely a view
+ * switch - no transform, controller or file is touched. */
+static void handle_pad(int fd, int blen, const dsplus_req_ctx_t *ctx)
+{
+    char text[16];
+
+    if (body_value(g_body, blen, "pad", text, sizeof(text)) != 0) {
+        log_400(ctx, "pad must be 0 or 1");
+        respond_text(fd, 400, "Bad Request", "pad must be 0 or 1\n");
+        return;
+    }
+
+    char *end = NULL;
+    long pad = strtol(text, &end, 10);
+
+    if (end == text || *end != '\0' || pad < 0 || pad >= DSPLUS_MAX_PADS) {
+        log_400(ctx, "pad out of range");
+        respond_text(fd, 400, "Bad Request", "pad must be 0 or 1\n");
+        return;
+    }
 
     pthread_mutex_lock(&g_state.lock);
-    g_state.pending_select = slot;
-    g_state.active_slot = slot;
+    g_state.view_pad = (int)pad;
     pthread_mutex_unlock(&g_state.lock);
 
     respond_json(fd, 200, "OK", k_ok_true);
@@ -590,7 +670,11 @@ static void handle_save(int fd, int blen, const char *query,
 
     pthread_mutex_lock(&g_state.lock);
     g_state.profiles[slot] = p;
-    g_state.pending_apply = slot;
+    /* Every pad running this slot picks the new profile up on its next sync. */
+    for (int pad = 0; pad < DSPLUS_MAX_PADS; pad++) {
+        if (g_state.pad_slots[pad] == slot)
+            g_state.pending_apply_mask |= (1u << pad);
+    }
     pthread_mutex_unlock(&g_state.lock);
 
     DSPLUS_LOG("webui save slot=%d bytes=%d cross->%d circle->%d",
@@ -622,7 +706,11 @@ static void handle_reset(int fd, int blen, const char *query,
 
     pthread_mutex_lock(&g_state.lock);
     g_state.profiles[slot] = p;
-    g_state.pending_apply = slot;
+    /* Every pad running this slot picks the defaults up on its next sync. */
+    for (int pad = 0; pad < DSPLUS_MAX_PADS; pad++) {
+        if (g_state.pad_slots[pad] == slot)
+            g_state.pending_apply_mask |= (1u << pad);
+    }
     pthread_mutex_unlock(&g_state.lock);
 
     DSPLUS_LOG("webui reset slot=%d", slot);
@@ -691,6 +779,7 @@ static void handle_calibrate(int fd, int blen, const dsplus_req_ctx_t *ctx)
     bool connected;
     bool busy;
     uint16_t pid;
+    int view;
 
     if (body_value(g_body, blen, "op", op_text, sizeof(op_text)) != 0) {
         log_400(ctx, "op is required");
@@ -724,16 +813,22 @@ static void handle_calibrate(int fd, int blen, const dsplus_req_ctx_t *ctx)
 
     pthread_mutex_lock(&g_state.lock);
 
-    connected = g_state.tel.connected;
-    pid = g_state.tel.pid;
-    busy = g_state.tel.cal_busy || g_state.pending_cal != DSPLUS_CAL_OP_NONE;
+    view = g_state.view_pad;
+    if (view < 0 || view >= DSPLUS_MAX_PADS)
+        view = 0;
+
+    connected = g_state.tel[view].connected;
+    pid = g_state.tel[view].pid;
+    busy = g_state.tel[view].cal_busy ||
+           g_state.pending_cal[view] != DSPLUS_CAL_OP_NONE;
 
     if (connected && pid == DSPLUS_PID_DUALSENSE && !busy) {
-        g_state.pending_cal = op;
-        g_state.pending_cal_permanent = permanent;
-        snprintf(g_state.tel.cal_stage, sizeof(g_state.tel.cal_stage), "%s",
-                 "queued");
-        snprintf(g_state.tel.cal_msg, sizeof(g_state.tel.cal_msg), "%s",
+        g_state.pending_cal[view] = op;
+        g_state.pending_cal_permanent[view] = permanent;
+        snprintf(g_state.tel[view].cal_stage,
+                 sizeof(g_state.tel[view].cal_stage), "%s", "queued");
+        snprintf(g_state.tel[view].cal_msg,
+                 sizeof(g_state.tel[view].cal_msg), "%s",
                  permanent ? "permanent request queued for the controller"
                            : "temporary request queued for the controller");
     }
@@ -760,7 +855,7 @@ static void handle_calibrate(int fd, int blen, const dsplus_req_ctx_t *ctx)
         return;
     }
 
-    DSPLUS_LOG("webui calibrate op=%s permanent=%d", op_text,
+    DSPLUS_LOG("webui calibrate pad=%d op=%s permanent=%d", view, op_text,
                permanent ? 1 : 0);
 
     respond_json(fd, 200, "OK", k_ok_true);
@@ -920,6 +1015,11 @@ static void handle_client(int fd)
         return;
     }
 
+    if (is_post && strcmp(target, "/api/pad") == 0) {
+        handle_pad(fd, have, &ctx);
+        return;
+    }
+
     if (is_post && strcmp(target, "/api/calibrate") == 0) {
         handle_calibrate(fd, have, &ctx);
         return;
@@ -1040,13 +1140,26 @@ int dsplus_webui_start(void)
 
     pthread_mutex_init(&g_state.lock, NULL);
 
-    memset(&g_state.tel, 0, sizeof(g_state.tel));
-    g_state.tel.raw_lx = g_state.tel.raw_ly = 128;
-    g_state.tel.raw_rx = g_state.tel.raw_ry = 128;
-    g_state.tel.out_lx = g_state.tel.out_ly = 128;
-    g_state.tel.out_rx = g_state.tel.out_ry = 128;
-    snprintf(g_state.tel.model, sizeof(g_state.tel.model), "%s", "unknown");
-    snprintf(g_state.tel.firmware, sizeof(g_state.tel.firmware), "%s", "-");
+    memset(g_state.tel, 0, sizeof(g_state.tel));
+
+    for (int pad = 0; pad < DSPLUS_MAX_PADS; pad++) {
+        g_state.tel[pad].raw_lx = g_state.tel[pad].raw_ly = 128;
+        g_state.tel[pad].raw_rx = g_state.tel[pad].raw_ry = 128;
+        g_state.tel[pad].out_lx = g_state.tel[pad].out_ly = 128;
+        g_state.tel[pad].out_rx = g_state.tel[pad].out_ry = 128;
+        snprintf(g_state.tel[pad].model, sizeof(g_state.tel[pad].model), "%s",
+                 "unknown");
+        snprintf(g_state.tel[pad].firmware,
+                 sizeof(g_state.tel[pad].firmware), "%s", "-");
+        snprintf(g_state.tel[pad].cal_stage,
+                 sizeof(g_state.tel[pad].cal_stage), "%s", "idle");
+        snprintf(g_state.tel[pad].cal_msg,
+                 sizeof(g_state.tel[pad].cal_msg), "%s",
+                 "no calibration request yet");
+        /* Nothing has failed before the first request, so the UI does not
+         * open on a red "last step failed" line. */
+        g_state.tel[pad].cal_ok = true;
+    }
 
     /* Every slot is read once here, before the thread exists, so the HTTP
      * side never calls the loader (whose scratch buffer is shared) while the
@@ -1058,16 +1171,16 @@ int dsplus_webui_start(void)
     if (g_state.active_slot < 0 || g_state.active_slot >= DSPLUS_PROFILE_SLOTS)
         g_state.active_slot = 0;
 
-    g_state.pending_select = -1;
-    g_state.pending_apply = -1;
-    g_state.pending_cal = DSPLUS_CAL_OP_NONE;
-    g_state.pending_cal_permanent = false;
-    snprintf(g_state.tel.cal_stage, sizeof(g_state.tel.cal_stage), "%s", "idle");
-    snprintf(g_state.tel.cal_msg, sizeof(g_state.tel.cal_msg), "%s",
-             "no calibration request yet");
-    /* Nothing has failed before the first request, so the UI does not open on
-     * a red "last step failed" line. */
-    g_state.tel.cal_ok = true;
+    /* Both pads start on the persisted slot; main() gives player 2 its own
+     * view of that slot without ever writing it back. */
+    for (int pad = 0; pad < DSPLUS_MAX_PADS; pad++) {
+        g_state.pad_slots[pad] = g_state.active_slot;
+        g_state.pending_select[pad] = -1;
+        g_state.pending_cal[pad] = DSPLUS_CAL_OP_NONE;
+        g_state.pending_cal_permanent[pad] = false;
+    }
+    g_state.pending_apply_mask = 0;
+    g_state.view_pad = 0;
 
     /* A dropped browser connection must not raise SIGPIPE and take the whole
      * payload down with it. */
@@ -1111,10 +1224,12 @@ bool dsplus_webui_is_listening(void)
     return g_listen_fd >= 0;
 }
 
-void dsplus_webui_publish(const dsplus_transform_t *t,
-                          const dsplus_telemetry_t *tel)
+void dsplus_webui_publish_pad(int pad, const dsplus_transform_t *t,
+                              const dsplus_telemetry_t *tel)
 {
     if (!g_started || !tel)
+        return;
+    if (pad < 0 || pad >= DSPLUS_MAX_PADS)
         return;
 
     pthread_mutex_lock(&g_state.lock);
@@ -1125,103 +1240,116 @@ void dsplus_webui_publish(const dsplus_transform_t *t,
     {
         dsplus_telemetry_t next = *tel;
 
-        next.cal_busy = g_state.tel.cal_busy;
-        next.cal_ok = g_state.tel.cal_ok;
-        memcpy(next.cal_stage, g_state.tel.cal_stage, sizeof(next.cal_stage));
-        memcpy(next.cal_msg, g_state.tel.cal_msg, sizeof(next.cal_msg));
-        g_state.tel = next;
+        next.cal_busy = g_state.tel[pad].cal_busy;
+        next.cal_ok = g_state.tel[pad].cal_ok;
+        memcpy(next.cal_stage, g_state.tel[pad].cal_stage,
+               sizeof(next.cal_stage));
+        memcpy(next.cal_msg, g_state.tel[pad].cal_msg, sizeof(next.cal_msg));
+        g_state.tel[pad] = next;
     }
 
     if (t && t->slot >= 0 && t->slot < DSPLUS_PROFILE_SLOTS) {
         /* Mirror the live profile, but never over a change the HTTP side has
          * queued and the input loop has not applied yet: that copy is newer.
-         * Same rule for the active slot while a select is pending. */
-        if (g_state.pending_apply != t->slot)
+         * Same rule for the slot a pad is running while a select is pending. */
+        if (!(g_state.pending_apply_mask & (1u << pad)))
             g_state.profiles[t->slot] = t->profile;
-        if (g_state.pending_select < 0)
-            g_state.active_slot = t->slot;
+        if (g_state.pending_select[pad] < 0) {
+            g_state.pad_slots[pad] = t->slot;
+            /* Only player 1's slot survives a restart. */
+            if (pad == 0)
+                g_state.active_slot = t->slot;
+        }
     }
     pthread_mutex_unlock(&g_state.lock);
 }
 
-bool dsplus_webui_take_cal(dsplus_cal_op_t *op_out, bool *permanent_out)
+int dsplus_webui_take_cal(dsplus_cal_op_t *op_out, bool *permanent_out)
 {
-    bool got = false;
+    int got = -1;
 
     if (!g_started)
-        return false;
+        return -1;
 
     pthread_mutex_lock(&g_state.lock);
 
-    if (g_state.pending_cal != DSPLUS_CAL_OP_NONE) {
-        dsplus_cal_op_t op = g_state.pending_cal;
-        bool permanent = g_state.pending_cal_permanent;
+    for (int pad = 0; pad < DSPLUS_MAX_PADS; pad++) {
+        if (g_state.pending_cal[pad] == DSPLUS_CAL_OP_NONE)
+            continue;
 
-        g_state.pending_cal = DSPLUS_CAL_OP_NONE;
-        g_state.pending_cal_permanent = false;
+        dsplus_cal_op_t op = g_state.pending_cal[pad];
+        bool permanent = g_state.pending_cal_permanent[pad];
 
-        g_state.tel.cal_busy = true;
-        snprintf(g_state.tel.cal_msg, sizeof(g_state.tel.cal_msg), "%s",
-                 "talking to the controller");
+        g_state.pending_cal[pad] = DSPLUS_CAL_OP_NONE;
+        g_state.pending_cal_permanent[pad] = false;
+
+        g_state.tel[pad].cal_busy = true;
+        snprintf(g_state.tel[pad].cal_msg, sizeof(g_state.tel[pad].cal_msg),
+                 "%s", "talking to the controller");
 
         if (op_out)
             *op_out = op;
         if (permanent_out)
             *permanent_out = permanent;
 
-        got = true;
+        got = pad;
+        break;
     }
 
     pthread_mutex_unlock(&g_state.lock);
     return got;
 }
 
-void dsplus_webui_cal_done(bool ok, const char *stage, const char *msg,
+void dsplus_webui_cal_done(int pad, bool ok, const char *stage, const char *msg,
                            const dsplus_nvs_status_t *nvs_opt)
 {
     if (!g_started)
         return;
+    if (pad < 0 || pad >= DSPLUS_MAX_PADS)
+        return;
 
     pthread_mutex_lock(&g_state.lock);
 
-    g_state.tel.cal_busy = false;
-    g_state.tel.cal_ok = ok;
-    snprintf(g_state.tel.cal_stage, sizeof(g_state.tel.cal_stage), "%s",
+    g_state.tel[pad].cal_busy = false;
+    g_state.tel[pad].cal_ok = ok;
+    snprintf(g_state.tel[pad].cal_stage,
+             sizeof(g_state.tel[pad].cal_stage), "%s",
              (stage && *stage) ? stage : "idle");
-    snprintf(g_state.tel.cal_msg, sizeof(g_state.tel.cal_msg), "%s",
+    snprintf(g_state.tel[pad].cal_msg, sizeof(g_state.tel[pad].cal_msg), "%s",
              msg ? msg : "");
 
     if (nvs_opt) {
-        g_state.tel.nvs_valid = nvs_opt->valid;
-        g_state.tel.nvs_locked = nvs_opt->locked;
-        g_state.tel.nvs_raw = nvs_opt->raw;
+        g_state.tel[pad].nvs_valid = nvs_opt->valid;
+        g_state.tel[pad].nvs_locked = nvs_opt->locked;
+        g_state.tel[pad].nvs_raw = nvs_opt->raw;
     }
 
     pthread_mutex_unlock(&g_state.lock);
 }
 
-void dsplus_webui_sync(dsplus_transform_t *t)
+void dsplus_webui_sync_pad(int pad, dsplus_transform_t *t)
 {
     if (!g_started || !t)
+        return;
+    if (pad < 0 || pad >= DSPLUS_MAX_PADS)
         return;
 
     pthread_mutex_lock(&g_state.lock);
 
-    if (g_state.pending_select >= 0) {
-        int slot = g_state.pending_select;
-        g_state.pending_select = -1;
+    if (g_state.pending_select[pad] >= 0) {
+        int slot = g_state.pending_select[pad];
+        g_state.pending_select[pad] = -1;
 
-        g_state.active_slot = slot;
+        g_state.pad_slots[pad] = slot;
         t->slot = slot;
         t->profile = g_state.profiles[slot];
     }
 
-    if (g_state.pending_apply >= 0) {
-        int slot = g_state.pending_apply;
-        g_state.pending_apply = -1;
+    if (g_state.pending_apply_mask & (1u << pad)) {
+        g_state.pending_apply_mask &= ~(1u << pad);
 
-        if (slot == t->slot)
-            t->profile = g_state.profiles[slot];
+        if (t->slot >= 0 && t->slot < DSPLUS_PROFILE_SLOTS)
+            t->profile = g_state.profiles[t->slot];
     }
 
     pthread_mutex_unlock(&g_state.lock);

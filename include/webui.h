@@ -9,9 +9,9 @@
  *
  * Threading model, which is the whole point of this module:
  *
- *   input loop (USB -> transform -> /dev/hid)
- *        |  dsplus_webui_publish()   copy a small snapshot in, microseconds
- *        |  dsplus_webui_sync()      apply a queued slot/profile change
+ *   input loop (two pads: USB -> transform -> /dev/hid)
+ *        |  dsplus_webui_publish_pad()  copy a small snapshot in, microseconds
+ *        |  dsplus_webui_sync_pad()     apply a queued slot/profile change
  *        v
  *   shared state, one pthread_mutex_t
  *        ^
@@ -58,8 +58,8 @@ typedef enum {
     DSPLUS_CAL_OP_NVS_REFRESH
 } dsplus_cal_op_t;
 
-/* One snapshot of the live controller, filled by the input loop on every
- * parsed HID packet and copied whole under the shared lock. */
+/* One snapshot of one pad, filled by the input loop on every parsed HID packet
+ * and copied whole under the shared lock. */
 typedef struct {
     bool     connected;
     uint16_t vid;
@@ -122,25 +122,26 @@ bool dsplus_webui_shutdown_requested(void);
  * (EADDRINUSE on another copy, or a port clash) is visible here. */
 bool dsplus_webui_is_listening(void);
 
-/* Copy one telemetry snapshot in and mirror the transform's live profile for
- * its slot. Called from the input loop; holds the lock for a few microseconds
- * and never blocks on I/O. */
-void dsplus_webui_publish(const dsplus_transform_t *t,
-                          const dsplus_telemetry_t *tel);
+/* Copy one pad's telemetry snapshot in and mirror its transform's live profile
+ * for its slot. Called from the input loop; holds the lock for a few
+ * microseconds and never blocks on I/O. pad is 0..DSPLUS_MAX_PADS-1. */
+void dsplus_webui_publish_pad(int pad, const dsplus_transform_t *t,
+                              const dsplus_telemetry_t *tel);
 
-/* Apply anything the HTTP side queued: a slot switch or an edited profile.
- * Called from the input loop before the next transform pass. */
-void dsplus_webui_sync(dsplus_transform_t *t);
+/* Apply anything the HTTP side queued for one pad: a slot switch or an edited
+ * profile. Called from the input loop before the next transform pass. */
+void dsplus_webui_sync_pad(int pad, dsplus_transform_t *t);
 
 /* Atomically pop one queued calibration request for the input loop. Returns
- * false when nothing is pending; on success cal_busy is already true, so a
- * second POST gets 409 instead of racing the first one. */
-bool dsplus_webui_take_cal(dsplus_cal_op_t *op_out, bool *permanent_out);
+ * the pad (0..DSPLUS_MAX_PADS-1) it was queued for, or -1 when nothing is
+ * pending; on success cal_busy is already set for that pad, so a second POST
+ * gets 409 instead of racing the first one. */
+int dsplus_webui_take_cal(dsplus_cal_op_t *op_out, bool *permanent_out);
 
-/* Publish the outcome of the request taken above: clears cal_busy, stores the
- * stage and message, and refreshes the NVS block when a status read happened.
- * Called from the input loop only. */
-void dsplus_webui_cal_done(bool ok, const char *stage, const char *msg,
+/* Publish the outcome of the request taken above on `pad`: clears its
+ * cal_busy, stores the stage and message, and refreshes its NVS block when a
+ * status read happened. Called from the input loop only. */
+void dsplus_webui_cal_done(int pad, bool ok, const char *stage, const char *msg,
                            const dsplus_nvs_status_t *nvs_opt);
 
 #endif /* DSPLUS_WEBUI_H */

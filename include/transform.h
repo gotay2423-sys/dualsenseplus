@@ -35,6 +35,15 @@ typedef struct {
     dsplus_profile_t profile;   /* active tuning, loaded from its slot      */
     int      slot;              /* 0..3                                     */
 
+    /* Log tag ("p1" / "p2"), set by main(), so the lines this engine prints
+     * on its own are attributable to one player. */
+    const char *tag;
+
+    /* Only player 1 owns the persisted startup slot. A shortcut pressed on
+     * player 2 cycles that pad's profile without rewriting active_profile,
+     * so the next launch still comes up as player 1's slot. */
+    bool     persist_active;
+
     bool     baseline_ready;
     bool     sampling;          /* still collecting resting samples         */
     uint64_t sample_start_ms;

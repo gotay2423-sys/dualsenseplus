@@ -37,6 +37,12 @@ typedef struct {
  * half-open device behind. */
 int dsplus_ugen_open(dsplus_ugen_t *dev);
 
+/* Same scan, but a node already claimed by another pad (exclude_name is that
+ * pad's "bus.addr") is skipped without being rejected: it stays a candidate
+ * for the next scan, unlike a node that is not a DualSense. NULL is exactly
+ * dsplus_ugen_open(). */
+int dsplus_ugen_open_excluding(dsplus_ugen_t *dev, const char *exclude_name);
+
 /* Release the claim and close every descriptor we own. Safe on a closed or
  * zeroed struct. */
 void dsplus_ugen_close(dsplus_ugen_t *dev);

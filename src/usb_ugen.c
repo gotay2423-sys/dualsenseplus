@@ -378,7 +378,7 @@ static int try_open(const char *name, dsplus_ugen_t *dev)
     return 0;
 }
 
-int dsplus_ugen_open(dsplus_ugen_t *dev)
+int dsplus_ugen_open_excluding(dsplus_ugen_t *dev, const char *exclude_name)
 {
     if (!dev)
         return -1;
@@ -400,6 +400,14 @@ int dsplus_ugen_open(dsplus_ugen_t *dev)
             continue;
         const char *name = e->d_name + 4;
 
+        /* The node the other pad already owns. Skipping it here - rather than
+         * rejecting it - matters: a reject is remembered for the rest of the
+         * scan, and this node is a perfectly good DualSense, just not ours to
+         * claim right now. */
+        if (exclude_name && *exclude_name &&
+            strcmp(name, exclude_name) == 0)
+            continue;
+
         /* Keep a device that was already rejected on this pass rejected, but
          * only while its node is still present. */
         bool held = false;
@@ -418,6 +426,11 @@ int dsplus_ugen_open(dsplus_ugen_t *dev)
 
     closedir(d);
     return rc;
+}
+
+int dsplus_ugen_open(dsplus_ugen_t *dev)
+{
+    return dsplus_ugen_open_excluding(dev, NULL);
 }
 
 int dsplus_ugen_read(dsplus_ugen_t *dev, uint8_t *buf, int len)

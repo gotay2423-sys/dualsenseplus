@@ -29,6 +29,10 @@
 #define DSPLUS_PID_DUALSENSE        0x0CE6
 #define DSPLUS_PID_DUALSENSE_EDGE   0x0DF2
 
+/* Two USB controllers at once: pad 0 is player 1 (the persistent pad), pad 1
+ * is player 2 and only exists while a second controller is attached. */
+#define DSPLUS_MAX_PADS             2
+
 /* USB DualSense input report 0x01 is 64 bytes including the report ID.
  * The kernel HID descriptor declares exactly this length, so every buffer
  * that crosses the boundary is this size and zero padded. */
@@ -39,7 +43,7 @@
 
 #define DSPLUS_FRAME_MS             4     /* yield after a short/invalid report */
 #define DSPLUS_INPUT_POLL_MS        10    /* poll() timeout on the IN endpoint  */
-#define DSPLUS_SCAN_INTERVAL_MS     100   /* USB rescan while unplugged */
+#define DSPLUS_SCAN_INTERVAL_MS     100   /* USB rescan while a pad is unplugged */
 
 /* While no controller is attached the virtual pad keeps reporting neutral
  * frames at this cadence, so the slot never goes silent and the system never

@@ -3,6 +3,10 @@
  *
  * Magic numbers and layouts verified against AnyController (src/vpad.c) and
  * FGG-XSense, which agree byte for byte.
+ *
+ * Every piece of state lives in the caller's dsplus_vpad_t, so two pads can be
+ * registered side by side: each has its own /dev/hid fd, kernel handle and
+ * report buffer.
  */
 
 #include "vpad.h"
@@ -14,41 +18,50 @@
 #include <sys/ioctl.h>
 #include <unistd.h>
 
-static int     g_hid_fd = -1;
-static int32_t g_handle = -1;
-static bool    g_active;
-static int     g_add_calls;
-static dsplus_vpad_report_t g_report;
-
-int dsplus_vpad_open(void)
+void dsplus_vpad_init(dsplus_vpad_t *vp)
 {
-    if (g_hid_fd >= 0)
+    if (!vp)
+        return;
+
+    memset(vp, 0, sizeof(*vp));
+    vp->fd = -1;
+    vp->handle = -1;
+    vp->active = false;
+    vp->add_calls = 0;
+}
+
+int dsplus_vpad_open(dsplus_vpad_t *vp)
+{
+    if (!vp)
+        return -1;
+
+    if (vp->fd >= 0)
         return 0;
 
-    g_hid_fd = open("/dev/hid", O_RDWR);
-    if (g_hid_fd < 0) {
+    vp->fd = open("/dev/hid", O_RDWR);
+    if (vp->fd < 0) {
         DSPLUS_LOG("cannot open /dev/hid: errno=%d", errno);
         return -1;
     }
     return 0;
 }
 
-bool dsplus_vpad_is_active(void)
+bool dsplus_vpad_is_active(const dsplus_vpad_t *vp)
 {
-    return g_active;
+    return vp && vp->active;
 }
 
-int dsplus_vpad_create(uint32_t user_id)
+int dsplus_vpad_create(dsplus_vpad_t *vp, uint32_t user_id)
 {
-    if (g_hid_fd < 0)
+    if (!vp || vp->fd < 0)
         return -1;
 
-    /* Exactly one registration per process. Registering again would create a
-     * second controller slot, which is how a stale instance ends up fighting
-     * the live one for player 1. */
-    if (g_active) {
+    /* Exactly one registration per instance. Registering the same instance
+     * again would create a second controller slot, which is how a stale copy
+     * ends up fighting the live one for the same player. */
+    if (vp->active) {
         DSPLUS_LOG("virtual pad already registered (handle=%d), not adding a second",
-                   (int)g_handle);
+                   (int)vp->handle);
         return 0;
     }
 
@@ -67,58 +80,59 @@ int dsplus_vpad_create(uint32_t user_id)
     req.data = desc;
     req.out  = &handle;
 
-    int rc = ioctl(g_hid_fd, DSPLUS_HID_ADD_DEVICE, &req);
-    g_add_calls++;
+    int rc = ioctl(vp->fd, DSPLUS_HID_ADD_DEVICE, &req);
+    vp->add_calls++;
     if (rc != 0) {
-        DSPLUS_LOG("HID_ADD_DEVICE failed: errno=%d (add #%d)", errno, g_add_calls);
+        DSPLUS_LOG("HID_ADD_DEVICE failed: errno=%d (add #%d)", errno,
+                   vp->add_calls);
         return -1;
     }
 
-    g_handle = handle;
-    g_active = true;
+    vp->handle = handle;
+    vp->active = true;
 
-    memset(&g_report, 0, sizeof(g_report));
-    g_report.left_stick_x  = 128;
-    g_report.left_stick_y  = 128;
-    g_report.right_stick_x = 128;
-    g_report.right_stick_y = 128;
-    g_report.active        = 1;
-    g_report.orient_w      = 1.0f;
+    memset(&vp->report, 0, sizeof(vp->report));
+    vp->report.left_stick_x  = 128;
+    vp->report.left_stick_y  = 128;
+    vp->report.right_stick_x = 128;
+    vp->report.right_stick_y = 128;
+    vp->report.active        = 1;
+    vp->report.orient_w      = 1.0f;
 
     DSPLUS_LOG("HID_ADD_DEVICE ok: add #%d handle=%d user=%u proto=%u class=%u desc=%d bytes",
-               g_add_calls, (int)g_handle, (unsigned)user_id,
+               vp->add_calls, (int)vp->handle, (unsigned)user_id,
                (unsigned)DSPLUS_VDEV_PROTO, (unsigned)DSPLUS_VDEV_CLASS_PAD,
                DSPLUS_VDEV_DESC_SIZE);
     return 0;
 }
 
-int dsplus_vpad_submit(const dsplus_pad_frame_t *frame)
+int dsplus_vpad_submit(dsplus_vpad_t *vp, const dsplus_pad_frame_t *frame)
 {
-    if (g_hid_fd < 0 || !g_active || !frame)
+    if (!vp || vp->fd < 0 || !vp->active || !frame)
         return -1;
 
-    g_report.buttons       = frame->buttons;
-    g_report.left_stick_x  = frame->left_stick_x;
-    g_report.left_stick_y  = frame->left_stick_y;
-    g_report.right_stick_x = frame->right_stick_x;
-    g_report.right_stick_y = frame->right_stick_y;
-    g_report.l2_analog     = frame->l2_analog;
-    g_report.r2_analog     = frame->r2_analog;
-    g_report.active        = 1;
+    vp->report.buttons       = frame->buttons;
+    vp->report.left_stick_x  = frame->left_stick_x;
+    vp->report.left_stick_y  = frame->left_stick_y;
+    vp->report.right_stick_x = frame->right_stick_x;
+    vp->report.right_stick_y = frame->right_stick_y;
+    vp->report.l2_analog     = frame->l2_analog;
+    vp->report.r2_analog     = frame->r2_analog;
+    vp->report.active        = 1;
 
     dsplus_hid_request_t req;
     memset(&req, 0, sizeof(req));
-    req.cmd  = (uint32_t)g_handle;
-    req.data = &g_report;
+    req.cmd  = (uint32_t)vp->handle;
+    req.data = &vp->report;
 
-    if (ioctl(g_hid_fd, DSPLUS_HID_INSERT_DATA, &req) != 0)
+    if (ioctl(vp->fd, DSPLUS_HID_INSERT_DATA, &req) != 0)
         return -1;
     return 0;
 }
 
-void dsplus_vpad_destroy(void)
+void dsplus_vpad_destroy(dsplus_vpad_t *vp)
 {
-    if (g_hid_fd < 0 || !g_active)
+    if (!vp || vp->fd < 0 || !vp->active)
         return;
 
     /* A pad left registered outlives the payload, so this must run on every
@@ -126,22 +140,26 @@ void dsplus_vpad_destroy(void)
     dsplus_hid_del_request_t del;
     memset(&del, 0, sizeof(del));
     del.cmd    = DSPLUS_HID_CMD_DEL;
-    del.handle = (uint32_t)g_handle;
-    if (ioctl(g_hid_fd, DSPLUS_HID_DEL_DEVICE, &del) != 0)
-        DSPLUS_LOG("HID_DEL_DEVICE failed: errno=%d (handle=%d)", errno, (int)g_handle);
+    del.handle = (uint32_t)vp->handle;
+    if (ioctl(vp->fd, DSPLUS_HID_DEL_DEVICE, &del) != 0)
+        DSPLUS_LOG("HID_DEL_DEVICE failed: errno=%d (handle=%d)", errno,
+                   (int)vp->handle);
     else
-        DSPLUS_LOG("virtual pad removed (handle=%d)", (int)g_handle);
+        DSPLUS_LOG("virtual pad removed (handle=%d)", (int)vp->handle);
 
-    g_active = false;
-    g_handle = -1;
+    vp->active = false;
+    vp->handle = -1;
 }
 
-void dsplus_vpad_close(void)
+void dsplus_vpad_close(dsplus_vpad_t *vp)
 {
-    dsplus_vpad_destroy();
+    if (!vp)
+        return;
 
-    if (g_hid_fd >= 0) {
-        close(g_hid_fd);
-        g_hid_fd = -1;
+    dsplus_vpad_destroy(vp);
+
+    if (vp->fd >= 0) {
+        close(vp->fd);
+        vp->fd = -1;
     }
 }

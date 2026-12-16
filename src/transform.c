@@ -137,6 +137,10 @@ void dsplus_transform_init(dsplus_transform_t *t)
 
     dsplus_profile_defaults(0, &t->profile);
     t->slot = 0;
+    t->tag = "p?";
+
+    /* Player 1 by default; main() clears it on the second pad. */
+    t->persist_active = true;
 
     t->rest_lx = t->rest_ly = DSPLUS_STICK_CENTRE;
     t->rest_rx = t->rest_ry = DSPLUS_STICK_CENTRE;
@@ -229,7 +233,8 @@ static void sample_baseline(dsplus_transform_t *t, const dsplus_input_t *in,
     t->rest_rx = average_or_centre(t->sum_rx, t->sample_count_rs);
     t->rest_ry = average_or_centre(t->sum_ry, t->sample_count_rs);
 
-    DSPLUS_LOG("drift baseline LS=(%d,%d) from %u samples, RS=(%d,%d) from %u",
+    DSPLUS_LOG("%s drift baseline LS=(%d,%d) from %u samples, RS=(%d,%d) from %u",
+               t->tag ? t->tag : "?",
                t->rest_lx, t->rest_ly, (unsigned)t->sample_count_ls,
                t->rest_rx, t->rest_ry, (unsigned)t->sample_count_rs);
 }
@@ -431,7 +436,8 @@ static bool update_profile_cycle(dsplus_transform_t *t,
     int next = (t->slot + 1) % DSPLUS_PROFILE_SLOTS;
 
     dsplus_transform_load_profile(t, next);
-    dsplus_profile_active_save(next);
+    if (t->persist_active)
+        dsplus_profile_active_save(next);
 
     t->hold_consumed = true;
     return true;
@@ -483,7 +489,8 @@ static bool update_edge_fn_shortcut(dsplus_transform_t *t,
         return false;
 
     dsplus_transform_load_profile(t, target_slot);
-    dsplus_profile_active_save(target_slot);
+    if (t->persist_active)
+        dsplus_profile_active_save(target_slot);
     return true;
 }
 

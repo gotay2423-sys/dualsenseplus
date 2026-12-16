@@ -1,15 +1,21 @@
 /*
- * DualSensePlus+ - Phase 0.5 proof of concept.
+ * DualSensePlus+ - Phase 1A/1B runtime with two USB players.
  *
- * Owns the USB DualSense through ugen, reports the controller's identity,
- * firmware and read-only NVS lock state once per connect, and forwards live
- * input through a /dev/hid virtual pad with a drift deadzone and an optional
- * Cross/Circle remap.
+ * Owns up to two USB DualSense/DualSense Edge controllers through ugen,
+ * reports each controller's identity, firmware and read-only NVS lock state
+ * once per connect, and forwards live input through its own /dev/hid virtual
+ * pad with per-stick deadzone, curves and button remap.
  *
- * The virtual pad is registered exactly once, at start-up, and lives for the
- * whole process: unplugging the cable makes it report neutral frames instead
- * of disappearing, so the system never re-opens the "who is using this
- * controller" picker and never shows a second slot.
+ * Two pads, two lifetimes:
+ *
+ *   player 1 (pad 0) is registered at start-up and lives for the whole
+ *   process; unplugging the cable makes it report neutral frames instead of
+ *   disappearing, so the system never re-opens the "who is using this
+ *   controller" picker and never shows a second slot.
+ *
+ *   player 2 (pad 1) is registered the first time a second controller is
+ *   attached. It also stays registered afterwards and simply reports neutral
+ *   frames while that controller is away.
  *
  * Deliberately absent: any game hook, any libScePad patching, any automatic
  * NVS or calibration write. Hardware stick calibration exists only as the
@@ -249,39 +255,69 @@ static void clear_pid_file(void)
         unlink(DSPLUS_PID_PATH);
 }
 
-/* ---- Virtual pad -------------------------------------------------------- */
+/* ---- Per-pad runtime ----------------------------------------------------
+ *
+ * Everything that used to be a single file-scope variable lives here once per
+ * pad: the USB node, the transform, the telemetry snapshot and the virtual pad
+ * registration. The loop keeps two of these and touches them symmetrically, so
+ * neither player's cable, driver state or vpad can disturb the other.
+ */
 
-static int g_submit_failures;
+typedef struct {
+    const char          *tag;       /* "p1" / "p2", for every log line       */
+    uint32_t             vpad_user; /* DSPLUS_VPAD_USER_P1 / _P2             */
+
+    dsplus_ugen_t        usb;
+    dsplus_transform_t   transform;
+    dsplus_telemetry_t   tel;
+    dsplus_vpad_t        vpad;
+
+    bool                 connected;
+    bool                 piped;
+    bool                 vpad_tried;   /* /dev/hid registration attempted    */
+
+    int                  submit_failures;
+    int                  eagain_streak;
+
+    bool                 rate_logged;
+    uint64_t             rate_start_ms;
+    uint64_t             rate_start_frames;
+    uint64_t             frames;
+    uint64_t             last_idle_ms;
+
+    char                 fw_text[24];
+} dsplus_pad_ctx_t;
 
 /* A failed insert is usually transient; only a sustained run of failures
  * means the kernel dropped the pad. Re-registering first removes the old
- * handle, so a recovery never leaves two devices behind. */
-static void submit_frame(const dsplus_pad_frame_t *frame)
+ * handle, so a recovery never leaves two devices behind on one player. */
+static void submit_frame(dsplus_pad_ctx_t *p, const dsplus_pad_frame_t *frame)
 {
     /* Nothing registered: a failed insert here would be counted as a pad
      * failure and trigger a re-register loop, so do not even try. */
-    if (!dsplus_vpad_is_active())
+    if (!dsplus_vpad_is_active(&p->vpad))
         return;
 
-    if (dsplus_vpad_submit(frame) == 0) {
-        g_submit_failures = 0;
+    if (dsplus_vpad_submit(&p->vpad, frame) == 0) {
+        p->submit_failures = 0;
         return;
     }
 
-    g_submit_failures++;
-    if (g_submit_failures == 1)
-        DSPLUS_LOG("vpad submit failed errno=%d", errno);
+    p->submit_failures++;
+    if (p->submit_failures == 1)
+        DSPLUS_LOG("%s vpad submit failed errno=%d", p->tag, errno);
 
-    if (g_submit_failures < DSPLUS_VPAD_MAX_FAILURES)
+    if (p->submit_failures < DSPLUS_VPAD_MAX_FAILURES)
         return;
 
-    DSPLUS_LOG("vpad submit failed %d times, re-registering the pad", g_submit_failures);
-    dsplus_vpad_destroy();
-    dsplus_vpad_create(DSPLUS_VPAD_USER);
-    g_submit_failures = 0;
+    DSPLUS_LOG("%s vpad submit failed %d times, re-registering the pad",
+               p->tag, p->submit_failures);
+    dsplus_vpad_destroy(&p->vpad);
+    dsplus_vpad_create(&p->vpad, p->vpad_user);
+    p->submit_failures = 0;
 }
 
-static void submit_neutral(void)
+static void submit_neutral(dsplus_pad_ctx_t *p)
 {
     dsplus_pad_frame_t idle;
 
@@ -291,16 +327,41 @@ static void submit_neutral(void)
     idle.right_stick_x = 128;
     idle.right_stick_y = 128;
 
-    submit_frame(&idle);
+    submit_frame(p, &idle);
+}
+
+/* Registers this pad's virtual DualSense. Player 1 does it at start-up; player
+ * 2 the first time a second controller appears. A failure is logged once and
+ * leaves that pad running blind rather than retrying forever. */
+static void vpad_provision(dsplus_pad_ctx_t *p)
+{
+    if (p->vpad_tried)
+        return;
+    p->vpad_tried = true;
+
+    if (dsplus_vpad_open(&p->vpad) != 0) {
+        DSPLUS_LOG("%s: /dev/hid unavailable, input will run blind", p->tag);
+        return;
+    }
+
+    if (dsplus_vpad_create(&p->vpad, p->vpad_user) != 0) {
+        DSPLUS_LOG("%s: virtual pad unavailable, input will run blind", p->tag);
+        return;
+    }
+
+    submit_neutral(p);
+    DSPLUS_LOG("%s virtual pad registered (user %u, handle %d), "
+               "persistent across unplug",
+               p->tag, (unsigned)p->vpad_user, (int)p->vpad.handle);
 }
 
 /* ---- Connect banner ----------------------------------------------------- */
 
 /* nvs_out is zeroed here and only filled when the read-only status query is
  * enabled and answers, so the caller can publish it without extra checks. */
-static void log_banner(dsplus_ugen_t *usb, char *fw_text, size_t fw_cap,
-                       dsplus_nvs_status_t *nvs_out)
+static void log_banner(dsplus_pad_ctx_t *p, dsplus_nvs_status_t *nvs_out)
 {
+    dsplus_ugen_t *usb = &p->usb;
     dsplus_model_t model = dsplus_hid_model_for(usb->pid);
     dsplus_fw_info_t fw;
     dsplus_nvs_status_t nvs;
@@ -310,72 +371,75 @@ static void log_banner(dsplus_ugen_t *usb, char *fw_text, size_t fw_cap,
         memset(nvs_out, 0, sizeof(*nvs_out));
 
     DSPLUS_LOG("-----------------------------------------------");
-    DSPLUS_LOG("%s phase 1a online", DSPLUS_NAME);
-    DSPLUS_LOG("ugen     /dev/usb/%s.0 (HID iface %d, IN ep%d, OUT %s%d)",
-               usb->name, usb->iface, usb->in_ep,
+    DSPLUS_LOG("%s %s phase 1a online", p->tag, DSPLUS_NAME);
+    DSPLUS_LOG("%s ugen     /dev/usb/%s.0 (HID iface %d, IN ep%d, OUT %s%d)",
+               p->tag, usb->name, usb->iface, usb->in_ep,
                usb->out_fd >= 0 ? "ep" : "none ",
                usb->out_fd >= 0 ? usb->out_ep : 0);
-    DSPLUS_LOG("VID:PID  %04X:%04X", usb->vid, usb->pid);
-    DSPLUS_LOG("model    %s", dsplus_model_name(model));
+    DSPLUS_LOG("%s VID:PID  %04X:%04X", p->tag, usb->vid, usb->pid);
+    DSPLUS_LOG("%s model    %s", p->tag, dsplus_model_name(model));
 
     if (dsplus_hid_read_fw_info(usb, &fw) == 0) {
-        snprintf(fw_text, fw_cap, "%02X.%02X.%04X",
+        snprintf(p->fw_text, sizeof(p->fw_text), "%02X.%02X.%04X",
                  (unsigned)((fw.fw_version >> 24) & 0xFF),
                  (unsigned)((fw.fw_version >> 16) & 0xFF),
                  (unsigned)(fw.fw_version & 0xFFFF));
 
-        DSPLUS_LOG("firmware %02X.%02X.%04X build %s %s hw 0x%08X update 0x%04X",
+        DSPLUS_LOG("%s firmware %02X.%02X.%04X build %s %s hw 0x%08X update 0x%04X",
+                   p->tag,
                    (unsigned)((fw.fw_version >> 24) & 0xFF),
                    (unsigned)((fw.fw_version >> 16) & 0xFF),
                    (unsigned)(fw.fw_version & 0xFFFF),
                    fw.build_date, fw.build_time,
                    (unsigned)fw.hw_version, (unsigned)fw.update_version);
     } else {
-        snprintf(fw_text, fw_cap, "%s", "unavailable");
-        DSPLUS_LOG("firmware unavailable (control transfer failed)");
+        snprintf(p->fw_text, sizeof(p->fw_text), "%s", "unavailable");
+        DSPLUS_LOG("%s firmware unavailable (control transfer failed)", p->tag);
     }
 
 #if DSPLUS_ENABLE_NVS_STATUS
     if (dsplus_hid_read_nvs_status(usb, &nvs) == 0) {
-        DSPLUS_LOG("NVS      %s (0x%08X)", nvs.locked ? "LOCKED" : "UNLOCKED",
-                   (unsigned)nvs.raw);
+        DSPLUS_LOG("%s NVS      %s (0x%08X)", p->tag,
+                   nvs.locked ? "LOCKED" : "UNLOCKED", (unsigned)nvs.raw);
         if (nvs_out)
             *nvs_out = nvs;
     } else {
-        DSPLUS_LOG("NVS      unknown (read-only status query failed)");
+        DSPLUS_LOG("%s NVS      unknown (read-only status query failed)", p->tag);
     }
 #else
     (void)nvs;
     (void)nvs_out;
-    DSPLUS_LOG("NVS      status query disabled in this build (no SET_REPORT)");
+    DSPLUS_LOG("%s NVS      status query disabled in this build (no SET_REPORT)",
+               p->tag);
 #endif
 
-    DSPLUS_LOG("guardrail NVS writes disabled, no unlock code present");
+    DSPLUS_LOG("%s guardrail NVS writes disabled, no unlock code present", p->tag);
     DSPLUS_LOG("-----------------------------------------------");
 }
 
 /* One profile in the log: the slot line is what a live test greps for, the
  * detail line carries the tuning that is actually in force. */
-static void log_profile(const dsplus_transform_t *t)
+static void log_profile(const dsplus_pad_ctx_t *p)
 {
-    const dsplus_profile_t *p = &t->profile;
+    const dsplus_transform_t *t = &p->transform;
+    const dsplus_profile_t *prof = &t->profile;
 
-    DSPLUS_LOG("profile=%d (%s)", t->slot, p->name);
+    DSPLUS_LOG("%s profile=%d (%s)", p->tag, t->slot, prof->name);
     DSPLUS_LOG("  LS dz %d%% outer %d%% %s trim %d rest %s, "
                "RS dz %d%% outer %d%% %s trim %d rest %s",
-               p->ls.deadzone_pct, p->ls.outer_pct,
-               dsplus_curve_name(p->ls.curve), p->ls.curve_adj,
-               p->ls.auto_drift ? "auto" : "fixed",
-               p->rs.deadzone_pct, p->rs.outer_pct,
-               dsplus_curve_name(p->rs.curve), p->rs.curve_adj,
-               p->rs.auto_drift ? "auto" : "fixed");
+               prof->ls.deadzone_pct, prof->ls.outer_pct,
+               dsplus_curve_name(prof->ls.curve), prof->ls.curve_adj,
+               prof->ls.auto_drift ? "auto" : "fixed",
+               prof->rs.deadzone_pct, prof->rs.outer_pct,
+               dsplus_curve_name(prof->rs.curve), prof->rs.curve_adj,
+               prof->rs.auto_drift ? "auto" : "fixed");
     DSPLUS_LOG("  L2 dz %d%% hair %d%% trig %s(%d,%d), R2 dz %d%% hair %d%% trig %s(%d,%d)",
-               p->l2.deadzone_pct, p->l2.hair_pct,
-               dsplus_trig_mode_name(p->l2.mode), p->l2.start_zone,
-               p->l2.strength,
-               p->r2.deadzone_pct, p->r2.hair_pct,
-               dsplus_trig_mode_name(p->r2.mode), p->r2.start_zone,
-               p->r2.strength);
+               prof->l2.deadzone_pct, prof->l2.hair_pct,
+               dsplus_trig_mode_name(prof->l2.mode), prof->l2.start_zone,
+               prof->l2.strength,
+               prof->r2.deadzone_pct, prof->r2.hair_pct,
+               dsplus_trig_mode_name(prof->r2.mode), prof->r2.start_zone,
+               prof->r2.strength);
 }
 
 /* ---- Controller output (LEDs + adaptive triggers) ------------------------
@@ -489,20 +553,20 @@ static void telemetry_frame(dsplus_telemetry_t *tel,
  * is the one outcome that must never depend on a successful write.
  */
 
-static void run_calibration(dsplus_ugen_t *usb, dsplus_transform_t *transform,
-                            dsplus_telemetry_t *tel, bool connected)
+static void run_calibration(dsplus_pad_ctx_t *p, int pad, dsplus_cal_op_t op,
+                            bool permanent)
 {
-    dsplus_cal_op_t op = DSPLUS_CAL_OP_NONE;
+    dsplus_ugen_t *usb = &p->usb;
+    dsplus_transform_t *transform = &p->transform;
+    dsplus_telemetry_t *tel = &p->tel;
+    bool connected = p->connected;
+
     dsplus_nvs_status_t nvs;
     dsplus_cal_result_t res;
-    bool permanent = false;
     bool nvs_read = false;
     bool ok = false;
     const char *stage = "idle";
     char msg[96];
-
-    if (!dsplus_webui_take_cal(&op, &permanent))
-        return;
 
     memset(&nvs, 0, sizeof(nvs));
     memset(&res, 0, sizeof(res));
@@ -628,7 +692,7 @@ static void run_calibration(dsplus_ugen_t *usb, dsplus_transform_t *transform,
     }
 
 out:
-    DSPLUS_LOG("cal %s: %s", ok ? "ok" : "failed", msg);
+    DSPLUS_LOG("%s cal %s: %s", p->tag, ok ? "ok" : "failed", msg);
 
     if (nvs_read) {
         tel->nvs_valid = nvs.valid;
@@ -638,44 +702,226 @@ out:
 
     /* Publish first: it copies the caller's snapshot wholesale, so the
      * calibration status has to be written by cal_done() after it. */
-    dsplus_webui_publish(transform, tel);
-    dsplus_webui_cal_done(ok, stage, msg, nvs_read ? &nvs : NULL);
+    dsplus_webui_publish_pad(pad, transform, tel);
+    dsplus_webui_cal_done(pad, ok, stage, msg, nvs_read ? &nvs : NULL);
+}
+
+/* Pops at most one queued request and runs it on the pad it was queued for.
+ * A request for a pad that is no longer connected is answered from here, with
+ * the reason, instead of waiting for that pad's next packet. */
+static void service_calibration(dsplus_pad_ctx_t *pads)
+{
+    bool permanent = false;
+    dsplus_cal_op_t op = DSPLUS_CAL_OP_NONE;
+    int pad = dsplus_webui_take_cal(&op, &permanent);
+
+    if (pad < 0)
+        return;
+
+    run_calibration(&pads[pad], pad, op, permanent);
+}
+
+/* ---- One pad's input step ----------------------------------------------
+ *
+ * Reads at most one report from this pad's IN endpoint and runs everything
+ * that follows from it. All of it is per-pad state, so a silent or stalling
+ * endpoint only ever costs its own player a frame.
+ *
+ * Returns 1 when the caller must not block in poll() (a report was handled, a
+ * disconnect was cleaned up, or the empty-read guard yielded), 0 when the
+ * endpoint was simply empty, and -1 after a disconnect so the caller can force
+ * an immediate rescan.
+ */
+static int pad_read_once(dsplus_pad_ctx_t *p, int pad)
+{
+    uint8_t report[DSPLUS_DS5_REPORT_LEN];
+    dsplus_input_t input;
+    dsplus_pad_frame_t frame;
+    uint64_t now;
+    int n = dsplus_ugen_read(&p->usb, report, sizeof(report));
+
+    if (n < 0) {
+        /* The node is gone: cable out, controller reset, or a USB stall. The
+         * pad stays registered and goes neutral, so the system does not re-run
+         * its controller assignment. */
+        DSPLUS_LOG("%s usb read failed (errno=%d), closing ugen node",
+                   p->tag, errno);
+        dsplus_ugen_close(&p->usb);
+        p->connected = false;
+        p->piped = false;
+        p->eagain_streak = 0;
+        p->rate_logged = false;
+        p->rate_start_ms = 0;
+        p->rate_start_frames = 0;
+        p->last_idle_ms = 0;
+        submit_neutral(p);
+        telemetry_idle(&p->tel);
+        dsplus_webui_publish_pad(pad, &p->transform, &p->tel);
+        DSPLUS_LOG("%s virtual pad kept registered, reporting neutral input",
+                   p->tag);
+        return -1;
+    }
+
+    if (n == 0) {
+        /* Nothing queued on the IN endpoint yet. A long run of empty reads
+         * means ugen keeps waking us without data, so yield once to avoid
+         * spinning; otherwise let the caller block in poll(). */
+        if (++p->eagain_streak >= 8) {
+            sleep_ms(1);
+            p->eagain_streak = 0;
+            return 1;
+        }
+        return 0;
+    }
+
+    /* Real data arrived, so the empty-read streak is over. */
+    p->eagain_streak = 0;
+
+    if (n < DSPLUS_DS5_REPORT_LEN) {
+        /* A short report at the USB boundary is not a usable frame. Yield so a
+         * misbehaving endpoint cannot spin this loop. */
+        sleep_ms(DSPLUS_FRAME_MS);
+        return 1;
+    }
+
+    if (dsplus_hid_parse(report, n, &input) != 0)
+        return 1;
+
+    now = mono_ms();
+
+    if (dsplus_transform_apply(&p->transform, &input, now, &frame)) {
+        log_profile(p);
+        /* L3 + R3 (or the Edge shortcut) changed the profile: light it
+         * immediately instead of on the next frame. */
+        sync_controller_output(&p->usb, &p->transform);
+    }
+
+    submit_frame(p, &frame);
+
+    p->frames++;
+    telemetry_frame(&p->tel, &p->transform, &input, &frame, p->frames);
+    dsplus_webui_publish_pad(pad, &p->transform, &p->tel);
+
+    if (!p->piped) {
+        p->piped = true;
+        p->rate_start_ms = now;
+        p->rate_start_frames = p->frames;
+        DSPLUS_LOG("%s piping input through the virtual pad", p->tag);
+    }
+
+    /* One measured-rate line per connection, two seconds in: proof of the real
+     * endpoint cadence rather than an assumed one. */
+    if (p->piped && !p->rate_logged && now - p->rate_start_ms >= 2000) {
+        uint64_t elapsed = now - p->rate_start_ms;
+        uint64_t df = p->frames - p->rate_start_frames;
+        uint64_t hz = elapsed ? (df * 1000u) / elapsed : 0;
+
+        DSPLUS_LOG("%s measured input rate: %llu Hz (%llu frames in %llu ms)",
+                   p->tag, (unsigned long long)hz, (unsigned long long)df,
+                   (unsigned long long)elapsed);
+        p->rate_logged = true;
+    }
+
+    return 1;
+}
+
+/* Claims one unconnected pad's ugen node, skipping the node the other player
+ * already owns, then brings that player up: virtual pad (player 2 only, and
+ * only once), banner, output report and a fresh drift window. */
+static void try_connect_pad(dsplus_pad_ctx_t *pads, int pad)
+{
+    dsplus_pad_ctx_t *p = &pads[pad];
+    const char *taken = NULL;
+    dsplus_nvs_status_t nvs;
+
+    for (int j = 0; j < DSPLUS_MAX_PADS; j++) {
+        if (j != pad && pads[j].connected) {
+            taken = pads[j].usb.name;
+            break;
+        }
+    }
+
+    if (dsplus_ugen_open_excluding(&p->usb, taken) != 0)
+        return;
+
+    p->connected = true;
+    p->piped = false;
+
+    /* Fresh session: no streak, and the rate window starts from this connect. */
+    p->eagain_streak = 0;
+    p->rate_logged = false;
+    p->rate_start_ms = 0;
+    p->rate_start_frames = 0;
+
+    /* Player 1 is already registered; player 2 claims its slot here, on the
+     * first controller it ever sees, and keeps it across unplugs. */
+    vpad_provision(p);
+
+    dsplus_hid_reset();
+    log_banner(p, &nvs);
+
+    /* The controller forgets its lightbar state across a reconnect, so the
+     * active profile is re-applied here. */
+    sync_controller_output(&p->usb, &p->transform);
+
+    p->tel.connected = true;
+    p->tel.vid = p->usb.vid;
+    p->tel.pid = p->usb.pid;
+    snprintf(p->tel.model, sizeof(p->tel.model), "%s",
+             dsplus_model_name(dsplus_hid_model_for(p->usb.pid)));
+    snprintf(p->tel.firmware, sizeof(p->tel.firmware), "%s", p->fw_text);
+
+    /* Read-only lock state, straight from the banner query: the UI shows it
+     * until the next unplug. */
+    p->tel.nvs_valid = nvs.valid;
+    p->tel.nvs_locked = nvs.locked;
+    p->tel.nvs_raw = nvs.raw;
+
+    dsplus_webui_publish_pad(pad, &p->transform, &p->tel);
+
+    DSPLUS_LOG("%s sampling resting drift for %d ms", p->tag,
+               DSPLUS_DRIFT_SAMPLE_MS);
+    dsplus_transform_restart_baseline(&p->transform, mono_ms());
+
+    DSPLUS_LOG("%s virtual pad reused, no new slot registered", p->tag);
 }
 
 int main(void)
 {
-    dsplus_ugen_t usb;
-    dsplus_transform_t transform;
-    dsplus_input_t input;
-    dsplus_pad_frame_t frame;
-    uint8_t report[DSPLUS_DS5_REPORT_LEN];
-
-    dsplus_telemetry_t tel;
-    char fw_text[24];
-
-    bool connected = false;
-    bool piped = false;
+    dsplus_pad_ctx_t pads[DSPLUS_MAX_PADS];
+    dsplus_pad_ctx_t *p1 = &pads[0];
+    dsplus_pad_ctx_t *p2 = &pads[1];
     uint64_t last_scan_ms = 0;
-    uint64_t last_idle_ms = 0;
-    uint64_t frames = 0;
 
-    /* Input cadence: the IN endpoint is read natively (no artificial frame
-     * delay) and one measured-Hz line is logged per connection. */
-    int eagain_streak = 0;
-    bool rate_logged = false;
-    uint64_t rate_start_ms = 0;
-    uint64_t rate_start_frames = 0;
+    memset(pads, 0, sizeof(pads));
 
-    memset(&usb, 0, sizeof(usb));
-    usb.ctl_fd = usb.in_fd = usb.out_fd = -1;
+    for (int i = 0; i < DSPLUS_MAX_PADS; i++) {
+        dsplus_pad_ctx_t *p = &pads[i];
 
-    dsplus_transform_init(&transform);
+        p->tag = i == 0 ? "p1" : "p2";
+        p->vpad_user = i == 0 ? DSPLUS_VPAD_USER_P1 : DSPLUS_VPAD_USER_P2;
 
-    memset(&tel, 0, sizeof(tel));
-    telemetry_idle(&tel);
-    snprintf(tel.model, sizeof(tel.model), "%s", "unknown");
-    snprintf(tel.firmware, sizeof(tel.firmware), "%s", "-");
-    snprintf(fw_text, sizeof(fw_text), "%s", "unavailable");
+        /* -1, not 0: fd 0 is a real descriptor on this platform. */
+        p->usb.ctl_fd = p->usb.in_fd = p->usb.out_fd = -1;
+        dsplus_vpad_init(&p->vpad);
+        dsplus_transform_init(&p->transform);
+        p->transform.tag = p->tag;
+
+        memset(&p->tel, 0, sizeof(p->tel));
+        telemetry_idle(&p->tel);
+        snprintf(p->tel.model, sizeof(p->tel.model), "%s", "unknown");
+        snprintf(p->tel.firmware, sizeof(p->tel.firmware), "%s", "-");
+        snprintf(p->tel.cal_stage, sizeof(p->tel.cal_stage), "%s", "idle");
+        snprintf(p->tel.cal_msg, sizeof(p->tel.cal_msg), "%s",
+                 "no calibration request yet");
+        /* Nothing has failed before the first request. */
+        p->tel.cal_ok = true;
+        snprintf(p->fw_text, sizeof(p->fw_text), "%s", "unavailable");
+    }
+
+    /* Player 2 cycles its own profile but must never rewrite the persisted
+     * startup slot, which belongs to player 1. */
+    p2->transform.persist_active = false;
 
     signal(SIGTERM, on_signal);
     signal(SIGINT, on_signal);
@@ -698,16 +944,20 @@ int main(void)
         DSPLUS_LOG("profiles: %s unusable, running on built-in defaults",
                    DSPLUS_PROFILE_DIR);
 
-    dsplus_transform_load_profile(&transform, dsplus_profile_active_load());
-    log_profile(&transform);
+    dsplus_transform_load_profile(&p1->transform, dsplus_profile_active_load());
+    dsplus_transform_load_profile(&p2->transform, 0);
+    log_profile(p1);
+    log_profile(p2);
 
     /* The web UI reads every slot once at start, so it is started after the
      * profile directory exists and before the first controller is waited for:
      * a phone can already tune while nothing is plugged in. */
-    if (dsplus_webui_start() == 0)
-        dsplus_webui_publish(&transform, &tel);
-    else
+    if (dsplus_webui_start() == 0) {
+        dsplus_webui_publish_pad(0, &p1->transform, &p1->tel);
+        dsplus_webui_publish_pad(1, &p2->transform, &p2->tel);
+    } else {
         DSPLUS_LOG("webui: not started, tuning stays file-only");
+    }
 
     DSPLUS_LOG("drift sample %d ms, idle frames every %d ms",
                DSPLUS_DRIFT_SAMPLE_MS, DSPLUS_IDLE_SUBMIT_MS);
@@ -716,208 +966,127 @@ int main(void)
     DSPLUS_LOG("edge shortcut: Fn + Triangle/Circle/Cross/Square jumps to slot "
                "1/2/3/4 (face press masked from pad output)");
 
-    if (dsplus_vpad_open() != 0) {
+    if (dsplus_vpad_open(&p1->vpad) != 0) {
         DSPLUS_LOG("fatal: /dev/hid unavailable");
         clear_pid_file();
         dsplus_log_close();
         return 1;
     }
 
-    /* Register once, before a controller is even attached, so the system sees
-     * a single stable slot for the lifetime of the payload. */
-    if (dsplus_vpad_create(DSPLUS_VPAD_USER) != 0) {
-        DSPLUS_LOG("virtual pad unavailable, input will run blind");
-    } else {
-        submit_neutral();
-        DSPLUS_LOG("virtual pad is persistent: it survives USB unplug and reconnect");
-    }
+    /* Player 1 is registered once, before a controller is even attached, so
+     * the system sees a single stable slot for the lifetime of the payload.
+     * Player 2 registers its slot the first time a second controller shows
+     * up (vpad_provision() in the scan below). */
+    vpad_provision(p1);
 
-    DSPLUS_LOG("waiting for a USB DualSense (VID %04X)...", DSPLUS_VID);
+    DSPLUS_LOG("waiting for a USB DualSense (VID %04X), up to two players...",
+               DSPLUS_VID);
 
     while (!g_stop && !dsplus_webui_shutdown_requested()) {
         uint64_t now = mono_ms();
+        struct pollfd pfds[DSPLUS_MAX_PADS];
+        int pf_pad[DSPLUS_MAX_PADS];
+        int nfds = 0;
+        bool yielded = false;
 
         /* Anything the web UI queued (slot switch, saved profile) lands here,
-         * at a safe point between two transform passes. A slot switch or an
-         * edit of the active profile changes what the controller should be
-         * showing, so the LEDs are pushed once from here instead of on every
-         * frame. The comparison is on a copy, because sync() may replace the
-         * whole profile in place. */
-        {
-            dsplus_profile_t before = transform.profile;
-            int prev_slot = transform.slot;
+         * at a safe point between two transform passes, for both players. A
+         * slot switch or an edit of a running profile changes what that
+         * controller should be showing, so its LEDs are pushed once from here
+         * instead of on every frame. The comparison is on a copy, because
+         * sync_pad() may replace the whole profile in place. */
+        for (int i = 0; i < DSPLUS_MAX_PADS; i++) {
+            dsplus_pad_ctx_t *p = &pads[i];
+            dsplus_profile_t before = p->transform.profile;
+            int prev_slot = p->transform.slot;
 
-            dsplus_webui_sync(&transform);
+            dsplus_webui_sync_pad(i, &p->transform);
 
-            if (transform.slot != prev_slot ||
-                memcmp(&before, &transform.profile, sizeof(before)) != 0)
-                sync_controller_output(&usb, &transform);
+            if (p->transform.slot != prev_slot ||
+                memcmp(&before, &p->transform.profile, sizeof(before)) != 0)
+                sync_controller_output(&p->usb, &p->transform);
         }
 
-        /* One queued hardware calibration step (Phase 3B), executed here so
-         * the 40 ms feature transactions stay off the web UI thread. */
-        run_calibration(&usb, &transform, &tel, connected);
+        /* One queued hardware calibration step (Phase 3B), run on the pad it
+         * was queued for so the 40 ms feature transactions stay off the web
+         * UI thread. */
+        service_calibration(pads);
 
-        if (!connected) {
-            /* Keep the registered pad alive and neutral while no controller
-             * is attached: a silent slot is what makes the system think the
-             * pad went away. */
-            if (now - last_idle_ms >= DSPLUS_IDLE_SUBMIT_MS) {
-                last_idle_ms = now;
-                submit_neutral();
-                dsplus_webui_publish(&transform, &tel);
+        /* Both pads keep reporting while their controller is away: a silent
+         * slot is what makes the system think the pad went away. */
+        for (int i = 0; i < DSPLUS_MAX_PADS; i++) {
+            dsplus_pad_ctx_t *p = &pads[i];
+
+            if (p->connected)
+                continue;
+
+            if (now - p->last_idle_ms >= DSPLUS_IDLE_SUBMIT_MS) {
+                p->last_idle_ms = now;
+                submit_neutral(p);
+                dsplus_webui_publish_pad(i, &p->transform, &p->tel);
             }
+        }
 
-            if (now - last_scan_ms >= DSPLUS_SCAN_INTERVAL_MS) {
-                last_scan_ms = now;
+        /* Rescan for a missing player. The node the other player owns is
+         * skipped without being rejected, so it stays a candidate next time. */
+        if (now - last_scan_ms >= DSPLUS_SCAN_INTERVAL_MS) {
+            last_scan_ms = now;
 
-                if (dsplus_ugen_open(&usb) == 0) {
-                    dsplus_nvs_status_t nvs;
-
-                    connected = true;
-                    piped = false;
-
-                    /* Fresh session: no streak, and the rate window starts
-                     * again from this connect. */
-                    eagain_streak = 0;
-                    rate_logged = false;
-                    rate_start_ms = 0;
-                    rate_start_frames = 0;
-
-                    dsplus_hid_reset();
-                    log_banner(&usb, fw_text, sizeof(fw_text), &nvs);
-
-                    /* The controller forgets its lightbar state across a
-                     * reconnect, so the active profile is re-applied here. */
-                    sync_controller_output(&usb, &transform);
-
-                    tel.connected = true;
-                    tel.vid = usb.vid;
-                    tel.pid = usb.pid;
-                    snprintf(tel.model, sizeof(tel.model), "%s",
-                             dsplus_model_name(dsplus_hid_model_for(usb.pid)));
-                    snprintf(tel.firmware, sizeof(tel.firmware), "%s", fw_text);
-
-                    /* Read-only lock state, straight from the banner query:
-                     * the UI shows it until the next unplug. */
-                    tel.nvs_valid = nvs.valid;
-                    tel.nvs_locked = nvs.locked;
-                    tel.nvs_raw = nvs.raw;
-
-                    dsplus_webui_publish(&transform, &tel);
-
-                    DSPLUS_LOG("sampling resting drift for %d ms",
-                               DSPLUS_DRIFT_SAMPLE_MS);
-                    dsplus_transform_restart_baseline(&transform, mono_ms());
-
-                    DSPLUS_LOG("virtual pad reused, no new slot registered");
-                }
+            for (int i = 0; i < DSPLUS_MAX_PADS; i++) {
+                if (!pads[i].connected)
+                    try_connect_pad(pads, i);
             }
+        }
 
+        for (int i = 0; i < DSPLUS_MAX_PADS; i++) {
+            if (!pads[i].connected)
+                continue;
+
+            pf_pad[nfds] = i;
+            pfds[nfds].fd = pads[i].usb.in_fd;
+            pfds[nfds].events = POLLIN;
+            pfds[nfds].revents = 0;
+            nfds++;
+        }
+
+        /* No controller at all: sleep instead of spinning, so the scan above
+         * still runs on time. */
+        if (nfds == 0) {
             sleep_ms(10);
             continue;
         }
 
-        int n = dsplus_ugen_read(&usb, report, sizeof(report));
+        /* Drain every pad that has data before blocking: one player's burst
+         * must never delay the other player's frame. */
+        for (int k = 0; k < nfds; k++) {
+            int rc = pad_read_once(&pads[pf_pad[k]], pf_pad[k]);
 
-        if (n < 0) {
-            /* The node is gone: cable out, controller reset, or a USB stall.
-             * The pad stays registered and goes neutral, so the system does
-             * not re-run its controller assignment. */
-            DSPLUS_LOG("usb read failed (errno=%d), closing ugen node", errno);
-            dsplus_ugen_close(&usb);
-            connected = false;
-            piped = false;
-            last_scan_ms = 0;
-            last_idle_ms = 0;
-
-            eagain_streak = 0;
-            rate_logged = false;
-            rate_start_ms = 0;
-            rate_start_frames = 0;
-            submit_neutral();
-            telemetry_idle(&tel);
-            dsplus_webui_publish(&transform, &tel);
-            DSPLUS_LOG("virtual pad kept registered, reporting neutral input");
-            continue;
+            /* An unplugged pad gets a rescan on the next pass. */
+            if (rc < 0)
+                last_scan_ms = 0;
+            if (rc != 0)
+                yielded = true;
         }
 
-        if (n == 0) {
-            /* Nothing queued on the IN endpoint yet. Block in poll() until a
-             * report is ready or the timeout expires instead of sleeping a
-             * fixed frame: that is what lets the endpoint deliver at its own
-             * rate (~1000 Hz) instead of being throttled to DSPLUS_FRAME_MS.
-             * A long run of empty reads means ugen keeps waking us without
-             * data, so yield once to avoid spinning. */
-            struct pollfd pfd;
-
-            if (++eagain_streak >= 8) {
-                sleep_ms(1);
-                eagain_streak = 0;
-                continue;
-            }
-
-            pfd.fd = usb.in_fd;
-            pfd.events = POLLIN;
-            pfd.revents = 0;
-
-            if (poll(&pfd, 1, DSPLUS_INPUT_POLL_MS) == 0)
-                eagain_streak = 0;
-            continue;
-        }
-
-        /* Real data arrived, so the empty-read streak is over. */
-        eagain_streak = 0;
-
-        if (n < DSPLUS_DS5_REPORT_LEN) {
-            /* A short report at the USB boundary is not a usable frame. Yield
-             * so a misbehaving endpoint cannot spin this loop. */
-            sleep_ms(DSPLUS_FRAME_MS);
-            continue;
-        }
-
-        if (dsplus_hid_parse(report, n, &input) != 0)
-            continue;
-
-        if (dsplus_transform_apply(&transform, &input, now, &frame)) {
-            log_profile(&transform);
-            /* L3 + R3 cycled the slot: light the new profile immediately. */
-            sync_controller_output(&usb, &transform);
-        }
-
-        submit_frame(&frame);
-
-        frames++;
-        telemetry_frame(&tel, &transform, &input, &frame, frames);
-        dsplus_webui_publish(&transform, &tel);
-
-        if (!piped) {
-            piped = true;
-            rate_start_ms = now;
-            rate_start_frames = frames;
-            DSPLUS_LOG("piping input through the virtual pad");
-        }
-
-        /* One measured-rate line per connection, two seconds in: proof of the
-         * real endpoint cadence rather than an assumed one. */
-        if (piped && !rate_logged && now - rate_start_ms >= 2000) {
-            uint64_t elapsed = now - rate_start_ms;
-            uint64_t df = frames - rate_start_frames;
-            uint64_t hz = elapsed ? (df * 1000u) / elapsed : 0;
-
-            DSPLUS_LOG("measured input rate: %llu Hz (%llu frames in %llu ms)",
-                       (unsigned long long)hz, (unsigned long long)df,
-                       (unsigned long long)elapsed);
-            rate_logged = true;
+        /* Block only when nothing moved: this is what lets both endpoints
+         * deliver at their own rate (~500/1000 Hz) instead of being throttled
+         * to a fixed frame delay. */
+        if (!yielded &&
+            poll(pfds, (nfds_t)nfds, DSPLUS_INPUT_POLL_MS) == 0) {
+            for (int k = 0; k < nfds; k++)
+                pads[pf_pad[k]].eagain_streak = 0;
         }
     }
 
-    DSPLUS_LOG("shutdown requested, frames forwarded: %llu",
-               (unsigned long long)frames);
+    DSPLUS_LOG("shutdown requested, frames forwarded: p1 %llu, p2 %llu",
+               (unsigned long long)p1->frames,
+               (unsigned long long)p2->frames);
 
     dsplus_webui_stop();
-    dsplus_vpad_close();
-    dsplus_ugen_close(&usb);
+    dsplus_vpad_close(&p1->vpad);
+    dsplus_vpad_close(&p2->vpad);
+    dsplus_ugen_close(&p1->usb);
+    dsplus_ugen_close(&p2->usb);
     clear_pid_file();
 
     DSPLUS_LOG("%s stopped", DSPLUS_NAME);
