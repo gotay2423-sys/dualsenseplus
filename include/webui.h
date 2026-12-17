@@ -44,6 +44,14 @@
 #define DSPLUS_WEBUI_PORT        8899
 #define DSPLUS_WEBUI_TIMEOUT_SEC 2
 
+/* v1.3 instrument-grade circularity: 72 sectors of 5 degrees, sampled by the
+ * input loop on every parsed frame so the sweep sees the real hardware rate
+ * instead of whatever the browser managed to poll. Each bin holds the furthest
+ * radius that sector has seen, in thousandths of the unit radius, capped at
+ * DSPLUS_CIRC_MAX_R (1420 = 1.42 radius, the overshoot ring). */
+#define DSPLUS_CIRC_SECTORS 72
+#define DSPLUS_CIRC_MAX_R   1420
+
 /* Phase 3B: one guided hardware calibration request, queued by the HTTP side
  * and executed by the input loop. The order matters: the UI drives the wizard
  * as a sequence of these, never as one blocking call. */
@@ -143,6 +151,12 @@ bool dsplus_webui_is_listening(void);
  * microseconds and never blocks on I/O. pad is 0..DSPLUS_MAX_PADS-1. */
 void dsplus_webui_publish_pad(int pad, const dsplus_transform_t *t,
                               const dsplus_telemetry_t *tel);
+
+/* Bump the monotonic state revision. The input loop calls it when a controller
+ * connects, disconnects or changes a state field that GET /api/live does not
+ * carry (model, firmware, NVS status); everything the HTTP side mutates bumps
+ * it internally. /api/live clients re-read /api/state when rev moves. */
+void dsplus_webui_bump_rev(void);
 
 /* Apply anything the HTTP side queued for one pad: a slot switch or an edited
  * profile. Called from the input loop before the next transform pass. */

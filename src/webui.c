@@ -24,7 +24,9 @@
 #include "webui.h"
 
 #include <errno.h>
+#include <math.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
@@ -83,6 +85,18 @@ typedef struct {
     /* POST /api/rebind: bits of pads the input loop must re-attach to a user.
      * Set here, cleared by dsplus_webui_take_rebind_mask(). */
     uint32_t           pending_rebind_mask;
+
+    /* v1.3 hardware-rate circularity, one measurement per pad so switching
+     * P1/P2 keeps each sweep intact. The input loop updates the bins from
+     * dsplus_webui_publish_pad(); the HTTP side only configures and clears. */
+    bool               circ_on[DSPLUS_MAX_PADS];
+    bool               circ_out[DSPLUS_MAX_PADS];   /* false=Raw, true=Output */
+    uint16_t           circ_ls[DSPLUS_MAX_PADS][DSPLUS_CIRC_SECTORS];
+    uint16_t           circ_rs[DSPLUS_MAX_PADS][DSPLUS_CIRC_SECTORS];
+
+    /* Monotonic revision of everything /api/live does not carry, so a 30 ms
+     * live poll only pulls the full state document when something moved. */
+    uint32_t           rev;
 } dsplus_webui_state_t;
 
 static dsplus_webui_state_t g_state;
@@ -361,6 +375,88 @@ static int body_slot(const char *body, int blen, const char *query, int *slot)
     return query_slot(query, slot);
 }
 
+/* ---- v1.3 circularity ---------------------------------------------------
+ *
+ * The sweep is sampled here, inside the same lock that copies the frame, so a
+ * fast stick pass cannot miss sectors between two browser polls. Only the rim
+ * counts (r >= 0.65) and a sector keeps its furthest radius, which is what
+ * makes a tidy circle read 1.000 in every visited bin.
+ */
+
+#define WEBUI_PI_F     3.14159265358979f
+#define WEBUI_TWO_PI_F 6.28318530717959f
+
+static void circ_sample_stick(uint16_t bin[DSPLUS_CIRC_SECTORS],
+                              unsigned x, unsigned y)
+{
+    float nx = ((float)x - 128.0f) / 127.0f;
+    float ny = ((float)y - 128.0f) / 127.0f;
+    float r;
+    int i;
+
+    if (nx < -1.0f)
+        nx = -1.0f;
+    else if (nx > 1.0f)
+        nx = 1.0f;
+    if (ny < -1.0f)
+        ny = -1.0f;
+    else if (ny > 1.0f)
+        ny = 1.0f;
+
+    r = sqrtf(nx * nx + ny * ny);
+    if (r < 0.65f)
+        return;
+
+    i = (int)((atan2f(ny, nx) + WEBUI_PI_F) / WEBUI_TWO_PI_F *
+              (float)DSPLUS_CIRC_SECTORS);
+    if (i < 0)
+        i = 0;
+    if (i >= DSPLUS_CIRC_SECTORS)
+        i = DSPLUS_CIRC_SECTORS - 1;
+
+    if (r > (float)DSPLUS_CIRC_MAX_R / 1000.0f)
+        r = (float)DSPLUS_CIRC_MAX_R / 1000.0f;
+
+    uint16_t v = (uint16_t)lroundf(r * 1000.0f);
+
+    if (v > bin[i])
+        bin[i] = v;
+}
+
+/* One circularity block for /api/state and /api/live. An untouched sweep is
+ * sent as two empty arrays, which keeps the fast live document small until the
+ * test is actually running. */
+static size_t json_circ(char *out, size_t cap, size_t len, bool on, bool use_out,
+                        const uint16_t *ls, const uint16_t *rs)
+{
+    bool any = false;
+
+    for (int i = 0; i < DSPLUS_CIRC_SECTORS; i++) {
+        if (ls[i] || rs[i]) {
+            any = true;
+            break;
+        }
+    }
+
+    len = jadd(out, cap, len, "\"circ\":{\"on\":%s,\"src\":\"%s\",",
+               on ? "true" : "false", use_out ? "out" : "raw");
+
+    if (!any)
+        return jadd(out, cap, len, "\"ls\":[],\"rs\":[]}");
+
+    len = jadd(out, cap, len, "\"ls\":[");
+    for (int i = 0; i < DSPLUS_CIRC_SECTORS; i++)
+        len = jadd(out, cap, len, "%u%s", (unsigned)ls[i],
+                   (i + 1 < DSPLUS_CIRC_SECTORS) ? "," : "");
+
+    len = jadd(out, cap, len, "],\"rs\":[");
+    for (int i = 0; i < DSPLUS_CIRC_SECTORS; i++)
+        len = jadd(out, cap, len, "%u%s", (unsigned)rs[i],
+                   (i + 1 < DSPLUS_CIRC_SECTORS) ? "," : "");
+
+    return jadd(out, cap, len, "]}");
+}
+
 /* ---- State document ----------------------------------------------------- */
 
 static size_t json_stick(char *out, size_t cap, size_t len, const char *key,
@@ -433,10 +529,15 @@ static size_t build_state_json(char *out, size_t cap)
     dsplus_telemetry_t tel;
     dsplus_telemetry_t pad_tel[DSPLUS_MAX_PADS];
     dsplus_profile_t   prof[DSPLUS_PROFILE_SLOTS];
+    uint16_t           circ_ls[DSPLUS_CIRC_SECTORS];
+    uint16_t           circ_rs[DSPLUS_CIRC_SECTORS];
     int slots[DSPLUS_MAX_PADS];
     int active;
     int view;
     bool toasts;
+    bool circ_on;
+    bool circ_out;
+    uint32_t rev;
 
     pthread_mutex_lock(&g_state.lock);
     view = g_state.view_pad;
@@ -447,6 +548,11 @@ static size_t build_state_json(char *out, size_t cap)
     memcpy(prof, g_state.profiles, sizeof(prof));
     memcpy(slots, g_state.pad_slots, sizeof(slots));
     active = slots[view];
+    memcpy(circ_ls, g_state.circ_ls[view], sizeof(circ_ls));
+    memcpy(circ_rs, g_state.circ_rs[view], sizeof(circ_rs));
+    circ_on = g_state.circ_on[view];
+    circ_out = g_state.circ_out[view];
+    rev = g_state.rev;
     pthread_mutex_unlock(&g_state.lock);
 
     /* Global, not per pad: read outside the state lock so the notify module's
@@ -456,9 +562,10 @@ static size_t build_state_json(char *out, size_t cap)
     size_t len = 0;
 
     len = jadd(out, cap, len,
-               "{\"connected\":%s,\"vid\":%u,\"pid\":%u,"
+               "{\"rev\":%u,\"connected\":%s,\"vid\":%u,\"pid\":%u,"
                "\"model\":\"%s\",\"firmware\":\"%s\",\"active\":%d,"
                "\"frames\":%llu,",
+               (unsigned)rev,
                tel.connected ? "true" : "false",
                (unsigned)tel.vid, (unsigned)tel.pid,
                tel.model, tel.firmware, active,
@@ -518,6 +625,11 @@ static size_t build_state_json(char *out, size_t cap)
                (double)tel.gyro[0], (double)tel.gyro[1], (double)tel.gyro[2],
                (double)tel.accel[0], (double)tel.accel[1], (double)tel.accel[2]);
 
+    /* v1.3 circularity: the same hardware-rate sweep /api/live carries, so the
+     * Calibration tab still reads it when only the full document is refreshed. */
+    len = json_circ(out, cap, len, circ_on, circ_out, circ_ls, circ_rs);
+    len = jadd(out, cap, len, ",");
+
     /* User binding of the viewed pad: the SceUserService id its /dev/hid
      * device was registered under and the kernel handle it got back. */
     len = jadd(out, cap, len, "\"vpad_user\":%u,\"vpad_handle\":%d,",
@@ -570,6 +682,92 @@ static size_t build_state_json(char *out, size_t cap)
     return len;
 }
 
+/* ---- Fast live document -------------------------------------------------
+ *
+ * GET /api/live is polled every 30 ms, so it carries only what changes at the
+ * hardware rate plus the circularity bins. Profiles, calibration detail and
+ * the pads array stay in /api/state: `rev` moves whenever one of those has
+ * changed, and the page pulls the full document then.
+ */
+static size_t build_live_json(char *out, size_t cap)
+{
+    dsplus_telemetry_t tel;
+    uint16_t circ_ls[DSPLUS_CIRC_SECTORS];
+    uint16_t circ_rs[DSPLUS_CIRC_SECTORS];
+    bool circ_on;
+    bool circ_out;
+    uint32_t rev;
+    int view;
+    int active;
+
+    pthread_mutex_lock(&g_state.lock);
+    view = g_state.view_pad;
+    if (view < 0 || view >= DSPLUS_MAX_PADS)
+        view = 0;
+    tel = g_state.tel[view];
+    active = g_state.pad_slots[view];
+    memcpy(circ_ls, g_state.circ_ls[view], sizeof(circ_ls));
+    memcpy(circ_rs, g_state.circ_rs[view], sizeof(circ_rs));
+    circ_on = g_state.circ_on[view];
+    circ_out = g_state.circ_out[view];
+    rev = g_state.rev;
+    pthread_mutex_unlock(&g_state.lock);
+
+    size_t len = 0;
+
+    len = jadd(out, cap, len,
+               "{\"rev\":%u,\"pad\":%d,\"connected\":%s,\"frames\":%llu,"
+               "\"active\":%d,\"mute\":%s,",
+               (unsigned)rev, view, tel.connected ? "true" : "false",
+               (unsigned long long)tel.frames, active,
+               tel.mute ? "true" : "false");
+
+    len = jadd(out, cap, len, "\"battery\":{\"pct\":%u,\"state\":%u},",
+               (unsigned)tel.battery_pct, (unsigned)tel.battery_state);
+
+    len = jadd(out, cap, len,
+               "\"raw\":{\"lx\":%u,\"ly\":%u,\"rx\":%u,\"ry\":%u,"
+               "\"l2\":%u,\"r2\":%u},",
+               (unsigned)tel.raw_lx, (unsigned)tel.raw_ly,
+               (unsigned)tel.raw_rx, (unsigned)tel.raw_ry,
+               (unsigned)tel.raw_l2, (unsigned)tel.raw_r2);
+
+    len = jadd(out, cap, len,
+               "\"out\":{\"lx\":%u,\"ly\":%u,\"rx\":%u,\"ry\":%u,"
+               "\"l2\":%u,\"r2\":%u},",
+               (unsigned)tel.out_lx, (unsigned)tel.out_ly,
+               (unsigned)tel.out_rx, (unsigned)tel.out_ry,
+               (unsigned)tel.out_l2, (unsigned)tel.out_r2);
+
+    len = jadd(out, cap, len,
+               "\"drift\":{\"ready\":%s,\"lx\":%d,\"ly\":%d,\"rx\":%d,\"ry\":%d},",
+               tel.drift_ready ? "true" : "false",
+               tel.drift_lx, tel.drift_ly, tel.drift_rx, tel.drift_ry);
+
+    len = jadd(out, cap, len,
+               "\"edge\":{\"lb\":%s,\"rb\":%s,\"fnl\":%s,\"fnr\":%s},",
+               tel.edge_lb ? "true" : "false",
+               tel.edge_rb ? "true" : "false",
+               tel.edge_fn_l ? "true" : "false",
+               tel.edge_fn_r ? "true" : "false");
+
+    len = jadd(out, cap, len,
+               "\"touch\":{\"count\":%u,\"x0\":%u,\"y0\":%u,\"x1\":%u,\"y1\":%u},",
+               (unsigned)tel.touch_count,
+               (unsigned)tel.touch_x[0], (unsigned)tel.touch_y[0],
+               (unsigned)tel.touch_x[1], (unsigned)tel.touch_y[1]);
+
+    len = jadd(out, cap, len,
+               "\"imu\":{\"gx\":%.2f,\"gy\":%.2f,\"gz\":%.2f,"
+               "\"ax\":%.2f,\"ay\":%.2f,\"az\":%.2f},",
+               (double)tel.gyro[0], (double)tel.gyro[1], (double)tel.gyro[2],
+               (double)tel.accel[0], (double)tel.accel[1], (double)tel.accel[2]);
+
+    len = json_circ(out, cap, len, circ_on, circ_out, circ_ls, circ_rs);
+
+    return jadd(out, cap, len, "}");
+}
+
 /* ---- Endpoint handlers -------------------------------------------------- */
 
 static const char k_ok_true[] = "{\"ok\":true}";
@@ -577,6 +775,12 @@ static const char k_ok_true[] = "{\"ok\":true}";
 static void handle_state(int fd)
 {
     size_t len = build_state_json(g_json, sizeof(g_json));
+    respond(fd, 200, "OK", "application/json", g_json, len);
+}
+
+static void handle_live(int fd)
+{
+    size_t len = build_live_json(g_json, sizeof(g_json));
     respond(fd, 200, "OK", "application/json", g_json, len);
 }
 
@@ -636,6 +840,7 @@ static void handle_select(int fd, int blen, const char *query,
     g_state.pad_slots[view] = slot;
     if (view == 0)
         g_state.active_slot = slot;
+    g_state.rev++;
     pthread_mutex_unlock(&g_state.lock);
 
     /* Persist first: if /data refuses the write the switch still happens in
@@ -671,6 +876,7 @@ static void handle_pad(int fd, int blen, const dsplus_req_ctx_t *ctx)
 
     pthread_mutex_lock(&g_state.lock);
     g_state.view_pad = (int)pad;
+    g_state.rev++;
     pthread_mutex_unlock(&g_state.lock);
 
     respond_json(fd, 200, "OK", k_ok_true);
@@ -711,8 +917,10 @@ static void handle_rebind(int fd, int blen, const dsplus_req_ctx_t *ctx)
     /* A pending bit already means the input loop has not reached this pad
      * yet, so a second click is coalesced instead of stacking two rebinds. */
     busy = (g_state.pending_rebind_mask & (1u << pad)) != 0;
-    if (!busy)
+    if (!busy) {
         g_state.pending_rebind_mask |= (1u << pad);
+        g_state.rev++;
+    }
 
     pthread_mutex_unlock(&g_state.lock);
 
@@ -743,6 +951,7 @@ static void handle_toasts(int fd, int blen, const dsplus_req_ctx_t *ctx)
         }
 
         dsplus_notify_set_enabled(text[0] == '1');
+        dsplus_webui_bump_rev();
     }
 
     if (body_value(g_body, blen, "test", text, sizeof(text)) == 0 &&
@@ -791,6 +1000,7 @@ static void handle_save(int fd, int blen, const char *query,
         if (g_state.pad_slots[pad] == slot)
             g_state.pending_apply_mask |= (1u << pad);
     }
+    g_state.rev++;
     pthread_mutex_unlock(&g_state.lock);
 
     DSPLUS_LOG("webui save slot=%d bytes=%d cross->%d circle->%d",
@@ -798,6 +1008,77 @@ static void handle_save(int fd, int blen, const char *query,
                (int)p.remap[DSPLUS_BTN_CIRCLE]);
 
     respond_json(fd, 200, "OK", k_ok_true);
+}
+
+/* POST /api/circ: configure the hardware-rate circularity sweep.
+ *
+ *   op=start|stop|clear|source
+ *   src=raw|out      required with op=source
+ *
+ * It always acts on the pad the page is looking at. clear wipes both buffers;
+ * a source change also wipes them, because a sweep taken from two different
+ * signals is not a measurement. Buffers are per pad, so switching P1/P2 never
+ * mixes two controllers. This is UI state only: no controller transaction.
+ */
+static void handle_circ(int fd, int blen, const dsplus_req_ctx_t *ctx)
+{
+    char op[16];
+    char src[16];
+    int view;
+    bool on;
+    bool use_out;
+
+    if (body_value(g_body, blen, "op", op, sizeof(op)) != 0) {
+        log_400(ctx, "op is required");
+        respond_text(fd, 400, "Bad Request", "op is required\n");
+        return;
+    }
+
+    if (strcmp(op, "start") != 0 && strcmp(op, "stop") != 0 &&
+        strcmp(op, "clear") != 0 && strcmp(op, "source") != 0) {
+        log_400(ctx, "unknown circ op");
+        respond_text(fd, 400, "Bad Request",
+                     "op must be start, stop, clear or source\n");
+        return;
+    }
+
+    if (strcmp(op, "source") == 0) {
+        if (body_value(g_body, blen, "src", src, sizeof(src)) != 0 ||
+            (strcmp(src, "raw") != 0 && strcmp(src, "out") != 0)) {
+            log_400(ctx, "src must be raw or out");
+            respond_text(fd, 400, "Bad Request", "src must be raw or out\n");
+            return;
+        }
+    }
+
+    pthread_mutex_lock(&g_state.lock);
+
+    view = g_state.view_pad;
+    if (view < 0 || view >= DSPLUS_MAX_PADS)
+        view = 0;
+
+    if (strcmp(op, "start") == 0) {
+        g_state.circ_on[view] = true;
+    } else if (strcmp(op, "stop") == 0) {
+        g_state.circ_on[view] = false;
+    } else if (strcmp(op, "clear") == 0) {
+        memset(g_state.circ_ls[view], 0, sizeof(g_state.circ_ls[view]));
+        memset(g_state.circ_rs[view], 0, sizeof(g_state.circ_rs[view]));
+    } else {
+        g_state.circ_out[view] = (strcmp(src, "out") == 0);
+        memset(g_state.circ_ls[view], 0, sizeof(g_state.circ_ls[view]));
+        memset(g_state.circ_rs[view], 0, sizeof(g_state.circ_rs[view]));
+    }
+
+    on = g_state.circ_on[view];
+    use_out = g_state.circ_out[view];
+
+    pthread_mutex_unlock(&g_state.lock);
+
+    snprintf(g_json, sizeof(g_json), "{\"ok\":true,\"on\":%s,\"src\":\"%s\"}",
+             on ? "true" : "false", use_out ? "out" : "raw");
+
+    respond_json(fd, 200, "OK", g_json);
 }
 
 static void handle_reset(int fd, int blen, const char *query,
@@ -827,6 +1108,7 @@ static void handle_reset(int fd, int blen, const char *query,
         if (g_state.pad_slots[pad] == slot)
             g_state.pending_apply_mask |= (1u << pad);
     }
+    g_state.rev++;
     pthread_mutex_unlock(&g_state.lock);
 
     DSPLUS_LOG("webui reset slot=%d", slot);
@@ -947,6 +1229,7 @@ static void handle_calibrate(int fd, int blen, const dsplus_req_ctx_t *ctx)
                  sizeof(g_state.tel[view].cal_msg), "%s",
                  permanent ? "permanent request queued for the controller"
                            : "temporary request queued for the controller");
+        g_state.rev++;
     }
 
     pthread_mutex_unlock(&g_state.lock);
@@ -1111,6 +1394,11 @@ static void handle_client(int fd)
         return;
     }
 
+    if (is_get && strcmp(target, "/api/live") == 0) {
+        handle_live(fd);
+        return;
+    }
+
     if (is_get && strcmp(target, "/api/export") == 0) {
         handle_export(fd, qs);
         return;
@@ -1143,6 +1431,11 @@ static void handle_client(int fd)
 
     if (is_post && strcmp(target, "/api/toasts") == 0) {
         handle_toasts(fd, have, &ctx);
+        return;
+    }
+
+    if (is_post && strcmp(target, "/api/circ") == 0) {
+        handle_circ(fd, have, &ctx);
         return;
     }
 
@@ -1243,6 +1536,16 @@ static void *server_thread(void *arg)
         }
 
         set_timeouts(cfd);
+
+        /* One request per connection, so the 30 ms live poll is a burst of
+         * tiny round trips. Nagle would hold the second segment of the reply
+         * until the first is acknowledged; the state document is often just
+         * over one segment, so turn it off for every client. */
+        {
+            int one = 1;
+            setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+        }
+
         handle_client(cfd);
         shutdown(cfd, SHUT_RDWR);
         close(cfd);
@@ -1308,6 +1611,14 @@ int dsplus_webui_start(void)
     g_state.pending_apply_mask = 0;
     g_state.pending_rebind_mask = 0;
     g_state.view_pad = 0;
+    g_state.rev = 0;
+
+    for (int pad = 0; pad < DSPLUS_MAX_PADS; pad++) {
+        g_state.circ_on[pad] = false;
+        g_state.circ_out[pad] = false;
+        memset(g_state.circ_ls[pad], 0, sizeof(g_state.circ_ls[pad]));
+        memset(g_state.circ_rs[pad], 0, sizeof(g_state.circ_rs[pad]));
+    }
 
     /* A dropped browser connection must not raise SIGPIPE and take the whole
      * payload down with it. */
@@ -1351,6 +1662,16 @@ bool dsplus_webui_is_listening(void)
     return g_listen_fd >= 0;
 }
 
+void dsplus_webui_bump_rev(void)
+{
+    if (!g_started)
+        return;
+
+    pthread_mutex_lock(&g_state.lock);
+    g_state.rev++;
+    pthread_mutex_unlock(&g_state.lock);
+}
+
 void dsplus_webui_publish_pad(int pad, const dsplus_transform_t *t,
                               const dsplus_telemetry_t *tel)
 {
@@ -1373,6 +1694,20 @@ void dsplus_webui_publish_pad(int pad, const dsplus_transform_t *t,
                sizeof(next.cal_stage));
         memcpy(next.cal_msg, g_state.tel[pad].cal_msg, sizeof(next.cal_msg));
         g_state.tel[pad] = next;
+    }
+
+    /* v1.3: sample the sweep from the frame just parsed, at the hardware rate,
+     * using whichever source the browser selected. This is the reason the
+     * measurement lives on the console: a 30 ms poll can never see every pass
+     * of a stick around the rim. */
+    if (g_state.circ_on[pad]) {
+        if (g_state.circ_out[pad]) {
+            circ_sample_stick(g_state.circ_ls[pad], tel->out_lx, tel->out_ly);
+            circ_sample_stick(g_state.circ_rs[pad], tel->out_rx, tel->out_ry);
+        } else {
+            circ_sample_stick(g_state.circ_ls[pad], tel->raw_lx, tel->raw_ly);
+            circ_sample_stick(g_state.circ_rs[pad], tel->raw_rx, tel->raw_ry);
+        }
     }
 
     if (t && t->slot >= 0 && t->slot < DSPLUS_PROFILE_SLOTS) {
@@ -1413,6 +1748,7 @@ int dsplus_webui_take_cal(dsplus_cal_op_t *op_out, bool *permanent_out)
         g_state.tel[pad].cal_busy = true;
         snprintf(g_state.tel[pad].cal_msg, sizeof(g_state.tel[pad].cal_msg),
                  "%s", "talking to the controller");
+        g_state.rev++;
 
         if (op_out)
             *op_out = op;
@@ -1451,6 +1787,7 @@ void dsplus_webui_cal_done(int pad, bool ok, const char *stage, const char *msg,
         g_state.tel[pad].nvs_raw = nvs_opt->raw;
     }
 
+    g_state.rev++;
     pthread_mutex_unlock(&g_state.lock);
 }
 

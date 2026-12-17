@@ -902,6 +902,7 @@ static int pad_read_once(dsplus_pad_ctx_t *p, int pad)
         submit_neutral(p);
         telemetry_idle(&p->tel);
         dsplus_webui_publish_pad(pad, &p->transform, &p->tel);
+        dsplus_webui_bump_rev();
         DSPLUS_LOG("%s virtual pad kept registered, reporting neutral input",
                    p->tag);
         dsplus_notify_send(DSPLUS_NOTIFY_KEY_NONE,
@@ -1027,6 +1028,7 @@ static void try_connect_pad(dsplus_pad_ctx_t *pads, int pad)
     p->tel.nvs_raw = nvs.raw;
 
     dsplus_webui_publish_pad(pad, &p->transform, &p->tel);
+    dsplus_webui_bump_rev();
 
     DSPLUS_LOG("%s sampling resting drift for %d ms", p->tag,
                DSPLUS_DRIFT_SAMPLE_MS);
@@ -1120,7 +1122,7 @@ int main(void)
          * only once the server thread owns the port, so the address it prints
          * is already answering. */
         dsplus_notify_send(DSPLUS_NOTIFY_KEY_NONE,
-                           "%s v1.2 Ready\nWeb UI: port %d", DSPLUS_NAME,
+                           "%s v1.3 Ready\nWeb UI: port %d", DSPLUS_NAME,
                            (int)DSPLUS_WEBUI_PORT);
     } else {
         DSPLUS_LOG("webui: not started, tuning stays file-only");

@@ -12,8 +12,8 @@ through **two persistent `/dev/hid` virtual pads**.
 
 Phase 0 is hardware-confirmed. Everything after it (1000 Hz poll, LEDs, NVS status, adaptive
 triggers, battery/mute, curve preview, chords/turbo/toggle, export/import, two players, v1.1a
-TV toasts, v1.2 touchpad + IMU passthrough) is code-complete and builds clean but has **not**
-run on hardware yet.
+TV toasts, v1.2 touchpad + IMU passthrough, v1.3 hardware-rate circularity + `/api/live`) is
+code-complete and builds clean but has **not** run on hardware yet.
 
 ## Hard rules (do not vary)
 
@@ -76,9 +76,9 @@ Link line, for reference:
 | `src/profile.c` | four profile slots under `/data/dualsenseplus/profiles/`, defaults, clamped key=value load/save, `dsplus_profile_format()` (one formatter for files and `GET /api/export`), chords (`remap2_*`), `turbo_*`, `toggle_mask`, v1.2 `touch_passthrough`/`imu_passthrough` |
 | `src/transform.c` | per-pad drift baseline, deadzone/outer/centre + six curves, trigger envelope, 18-source remap + chords, turbo, hold-toggle, L3+R3 cycle, Edge Fn+face shortcut, v1.2 touch packing + gyro/accel scaling; `persist_active` decides who may rewrite `active_profile` |
 | `src/vpad.c` | per-instance `/dev/hid` add/insert/del: every field lives in the caller's `dsplus_vpad_t`, so two pads never share a handle; `dsplus_vpad_resolve_user()` binds each pad through SceUserService (v1.1c) |
-| `src/webui.c` | one pthread HTTP/1.1 server on `0.0.0.0:8899`, per-pad telemetry snapshot, `/api/state`, `/api/pad`, `/api/rebind`, `/api/select`, `/api/save`, `/api/reset`, `/api/export`, `/api/calibrate`, `/api/toasts`, `/api/shutdown` |
+| `src/webui.c` | one pthread HTTP/1.1 server on `0.0.0.0:8899` (v1.3 sets `TCP_NODELAY` per socket), per-pad telemetry snapshot, `/api/state`, `/api/live`, `/api/pad`, `/api/rebind`, `/api/select`, `/api/save`, `/api/reset`, `/api/export`, `/api/calibrate`, `/api/circ`, `/api/toasts`, `/api/shutdown` |
 | `include/webui.h` | telemetry struct, `publish_pad`/`sync_pad`/`take_cal`/`cal_done`/`take_rebind_mask` API, calibration op enum |
-| `include/webui_html.h` | the whole UI (HTML/CSS/JS, 84.6 KB) compiled in as one string, including the P1/P2 switcher, the Rebind Pad card and the v1.2 mini touchpad + motion readout |
+| `include/webui_html.h` | the whole UI (HTML/CSS/JS, 93.3 KB) compiled in as one string: P1/P2 switcher, the instrument-grade stick canvases with the hardware-rate circularity sweep and 4x zoom (v1.3), the Rebind Pad card and the v1.2 mini touchpad + motion readout |
 | `include/vpad.h` | `dsplus_vpad_t` (fd, handle, active, add_calls, bound_user, report), the `0xA0` report struct with an `offsetof` assert per verified field, `dsplus_login_user_list_t`, `DSPLUS_VPAD_USER_P1/_P2`, `dsplus_vpad_resolve_user()` |
 | `include/dsplus_config.h` | identity, paths, timings, `DSPLUS_MAX_PADS 2`, `DSPLUS_SETTINGS_PATH`, `DSPLUS_LOG` macro |
 | `include/dsplus_notify.h` | toast queue/worker API, `DSPLUS_NOTIFY_KEY_NONE`, queue and timing constants |
@@ -239,28 +239,39 @@ from `samples/browser/Makefile`. All five symbols were confirmed exported with
 2. **Isolation** — the USB → transform → `/dev/hid` loop never touches a socket. It calls
    `dsplus_webui_sync_pad()` at the top of each pass and `dsplus_webui_publish_pad()` after
    each frame; both copy a small struct under the mutex.
-3. **Endpoints** - `GET /` (embedded page), `GET /api/state`, `GET /api/export?slot=`,
-   `POST /api/pad` (`pad=0|1`), `POST /api/rebind` (`pad=0|1` optional), `POST /api/select`
-   (`slot=`), `POST /api/save` (`slot=` plus
-   the exact `key=value` lines), `POST /api/reset` (`slot=`), `POST /api/calibrate`,
-   `POST /api/toasts` (`enabled=0|1`, `test=1`) and `POST /api/shutdown`. Save/reset reuse
-   `profile.c`'s parser through
+3. **Endpoints** - `GET /` (embedded page), `GET /api/state`, `GET /api/live` (v1.3),
+   `GET /api/export?slot=`, `POST /api/pad` (`pad=0|1`), `POST /api/rebind` (`pad=0|1`
+   optional), `POST /api/select` (`slot=`), `POST /api/save` (`slot=` plus the exact
+   `key=value` lines), `POST /api/reset` (`slot=`), `POST /api/calibrate`, `POST /api/circ`
+   (`op=start|stop|clear|source`, plus `src=raw|out`), `POST /api/toasts` (`enabled=0|1`,
+   `test=1`) and `POST /api/shutdown`. Save/reset reuse `profile.c`'s parser through
    `dsplus_profile_apply_text()`; there is no second config format and no JSON parser.
 4. **UI** — one compiled-in document, dark, mobile-first. A **P1/P2 switcher** above the
    profile tabs shows a dot plus model and slot per player (`Disconnected` when its slot has no
    controller); clicking it posts `/api/pad`, drops the unsaved form copy, bumps `pollGen` and
-   force-polls so the page rebuilds from the other player's state. Then both stick canvases
-   every 120 ms with inner/outer rings, dim raw dot, bright transformed dot, drift coordinates,
+   force-polls so the page rebuilds from the other player's state. Then both stick canvases,
    L2/R2 bars, Edge LB/RB/FnL/FnR, battery, mute, lightbar colour, a live response-curve graph
    per stick, the full tuning form per slot, chord/turbo/toggle controls, Export/Import, the
    calibration wizard, a **TV Toasts: ON/OFF** switch with **Test Toast**, a **Rebind Pad** card
    with a live `Bound User: 0x...` / `handle N` readout, a Stop button, and (v1.2) a mini
    1920x1080 touchpad with a live dot per contact, a one-line gyro/accel readout, and the two
    passthrough checkboxes under Profile & System.
-5. **Threading rules** — `dsplus_profile_load()` has a `static` scratch buffer, so only the
+5. **v1.3 transport and canvases** — one `GET /api/state` on boot, then `GET /api/live` every
+   30 ms, next request scheduled only from the previous reply (single-connection server), with
+   `TCP_NODELAY` set on every accepted socket. `live.rev` moving (or any POST) pulls
+   `/api/state` once for profiles, tabs, calibration, NVS and the binding. Body: every byte in
+   the UI maps through `max(-1, min(1, (v-128)/127))`, the same mapping the C sampler uses.
+   `drawStick()` is instrument grade: `R = 0.34*min(w,h)`, dashed square limit and 50% ring,
+   crisp unit circle, 72-sector sweep from C (cyan wedges to 1.0, magenta overshoot to 1.42,
+   1.5 px polyline rim), deadzone/clamp rings tracking the unsaved sliders, raw point a hollow
+   4 px ring, output a 3 px solid `#7be0c0` dot joined to centre by a 1 px vector, drift a ±3 px
+   amber crosshair, no `shadowBlur`. **4x Zoom** rescales points ×4 around centre, clips to the
+   circle, draws 5/10/15/20% rings, hides wedge fill and shows a "4x" badge.
+6. **Threading rules** — `dsplus_profile_load()` has a `static` scratch buffer, so only the
    input thread ever calls it; the web thread loads all four slots once *before* it starts, and
    save/reset work on stack copies. `publish_pad()` refuses to mirror a pad's profile or slot
-   while that pad has a web-side change queued.
+   while that pad has a web-side change queued. v1.3 samples the sweep inside
+   `publish_pad()`, under the same mutex that copies the frame.
 
 `0x82`, NVS unlock and calibration writes exist only in the Phase 3B block: `POST
 /api/calibrate` validates `op`, refuses a disconnected controller or any PID other than
@@ -349,6 +360,9 @@ after a Finish even when the store failed.
 - v1.2: that games see the injected touch contacts at `0x20`/`0x28` and read the two motion
   vectors with the expected sign and magnitude (a still pad face up should be about `1 g` on
   accel Z and near `0 rad/s` on the gyro).
+- v1.3: that the 30 ms `/api/live` loop really settles at USB rate against the single-threaded
+  server on a phone, that the sweep draws a closed ring after one slow full circle (magenta only
+  at the corners), and that 4x Zoom stays smooth while dragging the stick.
 - Web UI: confirm `socket`/`bind`/`accept`/`poll`/`pthread_create` really are serviced by
   `libkernel_web.so` on 13.60, that the payload host is reachable on 8899 from a phone, and that
   a browser disconnect never disturbs the input loop.
@@ -413,3 +427,9 @@ after a Finish even when the store failed.
     `DualSensePlus+ [P1] Rebound (0x...)` appears, and the pad now belongs to the new user.
     Then write `0x10000000` into `/data/dualsenseplus/bind_user` and rebind again: the log must
     say `source=override`.
+11. v1.3 telemetry: with the page open, confirm the stick dots move at hardware rate (no
+    visible 120 ms stepping), press **Test Circularity**, sweep each stick slowly twice around
+    the rim and confirm the ring closes with `LS`/`RS` errors near 0%, then press **Clear** and
+    watch it empty. Switch **Raw / Output** and confirm the sweep resets both sticks. Toggle
+    **4x Zoom** and confirm only the points scale, the badge shows, and nothing paints outside
+    the circle. Switching P1/P2 must keep each pad's own sweep.

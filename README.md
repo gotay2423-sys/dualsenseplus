@@ -220,6 +220,7 @@ rate line is measured, not assumed.
 | One controller connected | HID interface located in the config descriptor, Sony's driver detached and verified gone, interface claimed, banner logged, 500 ms drift sampled |
 | Second controller connected | player 2's virtual pad is registered once, its banner logged, its own drift sampled; player 1 is untouched |
 | Stick inside its profile deadzone | reported dead centre, rescaled to full travel beyond it |
+| Circularity test on (v1.3) | the console stores each 5 degree sector's furthest radius on every parsed USB frame, so a fast pass cannot be missed between polls; the page only mirrors the 72 bins |
 | L3 + R3 held 1 s | that pad advances to the next profile slot and persists it (player 1 only writes `active_profile`); both clicks masked while held |
 | Edge Fn + a face button | jumps straight to slots 1-4; the face press is masked from the pad output |
 | Cable pulled | that pad stays registered and reports neutral frames every 50 ms; the other player keeps running |
@@ -322,7 +323,9 @@ ELF. Open it from a phone on the same network.
 | --- | --- | --- |
 | `GET /` | - | the UI itself |
 | `GET /api/state` | - | telemetry for the viewed pad + all four slots as one JSON document |
+| `GET /api/live` | - | compact fast document (~800 B, ~1.4 KB with a full sweep): `rev`, `pad`, `connected`, `frames`, `active`, `mute`, `battery`, `raw`, `out`, `drift`, `edge`, `touch`, `imu`, `circ` (v1.3) |
 | `GET /api/export` | `?slot=0..3` optional | that slot as `.cfg` text (default: the viewed pad's slot) |
+| `POST /api/circ` | `op=start\|stop\|clear\|source` (+ `src=raw\|out`) | start/stop/clear the hardware-rate circularity sweep, or switch it between raw and transformed input (v1.3) |
 | `POST /api/pad` | `pad=0\|1` | switch which player the page views |
 | `POST /api/rebind` | `pad=0\|1` optional | re-attach that pad (default: the viewed one) to the current SceUserService user |
 | `POST /api/select` | `slot=0..3` | switch the viewed pad's slot (player 1 also persists it) |
@@ -339,12 +342,31 @@ that pad, plus a compact `"pads"` array (one entry per player: `pad`,
 `vpad_handle`) and `"toasts_enabled"`. v1.2 adds `"touch"`
 (`count`, `x0`/`y0`, `x1`/`y1`) and `"imu"` (`gx`/`gy`/`gz` in rad/s,
 `ax`/`ay`/`az` in g) for the viewed pad, plus `"pass"` per profile slot.
+v1.3 adds `"rev"`, a monotonic counter that moves whenever anything the fast
+document does not carry changes (viewed pad, slot, profile save/reset, connect or
+disconnect, NVS/calibration, toasts, rebind), and `"circ"` - the 72-sector sweep.
+`GET /api/live` carries the same telemetry without the profiles array, so the
+page can poll it at USB rate; an untouched sweep is sent as `"ls":[],"rs":[]`.
 
-The page polls every 120 ms and shows a **P1 / P2 switcher** above the profile
-tabs - a dot plus model and slot per player, `Disconnected` when that player has
-no controller - then both stick canvases (inner/outer rings, dim raw dot, bright
-transformed dot, drift coordinates), a **mini 1920x1080 touchpad** with a live
-dot per contact and a one-line **gyro / accel** readout (v1.2), L2/R2 bars, Edge
+The page fetches `GET /api/state` once on boot, then polls `GET /api/live` every
+30 ms - one request in flight at a time, the next scheduled only from the reply,
+because the single-threaded server closes each connection. When `rev` moves (or
+right after a POST) it pulls `/api/state` again for profiles, tabs, calibration,
+NVS and the binding.
+
+Above the stick canvases sits the **P1 / P2 switcher** - a dot plus model and
+slot per player, `Disconnected` when that player has no controller. Each stick is
+drawn as an instrument (v1.3): faint dashed square limit and halfway ring, a
+crisp unit circle with a centre crosshair, the 72-sector circularity sweep as
+translucent cyan wedges with magenta overshoot past the rim and a 1.5 px polyline
+joining the visited sector peaks, plus live deadzone and outer-clamp rings that
+follow the unsaved sliders. The raw point is a hollow 4 px ring, the transformed
+point a 3 px solid dot joined to centre by a 1 px vector, the drift baseline a
+tiny amber crosshair, and the whole sweep is sampled on the console on every
+parsed USB frame - not in the browser. **4x Zoom** scales the points four times
+around centre, clips them to the circle, draws 5/10/15/20% rings and hides the
+wedge fill. Below that: a **mini 1920x1080 touchpad** with a live dot per
+contact and a one-line **gyro / accel** readout (v1.2), L2/R2 bars, Edge
 LB/RB/FnL/FnR state, battery percentage/state, mute, the lightbar colour, a live
 response-curve graph per stick that follows the unsaved sliders, the full tuning
 form per slot with Apply & Save / Reset Slot, chord / turbo / toggle controls,
@@ -365,7 +387,7 @@ a calibration finished, the payload stopped.
 
 | When | Toast |
 | --- | --- |
-| start-up, once the web UI is up | `DualSensePlus+ v1.2 Ready` / `Web UI: port 8899` |
+| start-up, once the web UI is up | `DualSensePlus+ v1.3 Ready` / `Web UI: port 8899` |
 | L3+R3, Edge Fn+face, `POST /api/select` | `DualSensePlus+ [P1]: Slot 1 - FPS Crisp` |
 | controller attached / cable out | `DualSensePlus+ [P1]: DualSense Edge connected` / `... disconnected` |
 | Phase 3B store, lock, or any failure | `DualSensePlus+ [P1]: cal ok - centre stored, NVS LOCKED` |
@@ -477,6 +499,13 @@ send_payload.py           TCP sender, hot-redeploy via /api/shutdown, --follow
   `include/vpad.h`, so a layout change breaks the build. The USB report `0x01`
   input offsets (gyro 16..21, accel 22..27, touch 33..40) match
   `hid-playstation.c`.
+- v1.3: the circularity sweep is cumulative maximum radius per 5 degree sector,
+  sampled on every parsed USB frame inside the same mutex that copies the frame,
+  so no browser poll rate can miss a fast pass. `GET /api/live` measures about
+  1.4 KB with both arrays full, well under the 10 KB JSON scratch and the 12 KB
+  request buffer; `TCP_NODELAY` is set on every accepted socket so the 30 ms loop
+  is not held back by Nagle. The embedded page script (50.0 KB) passes
+  `node --check` after C-unescaping the string literal.
 
 **Needs a live PS5 to confirm**
 
