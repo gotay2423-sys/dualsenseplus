@@ -618,6 +618,13 @@ static void telemetry_idle(dsplus_telemetry_t *tel)
     tel->nvs_valid = false;
     tel->nvs_locked = false;
     tel->nvs_raw = 0;
+    tel->touch_count = 0;
+    tel->touch_x[0] = tel->touch_x[1] = 0;
+    tel->touch_y[0] = tel->touch_y[1] = 0;
+    for (int i = 0; i < 3; i++) {
+        tel->gyro[i] = 0.0f;
+        tel->accel[i] = 0.0f;
+    }
 }
 
 static void telemetry_frame(dsplus_telemetry_t *tel,
@@ -656,6 +663,18 @@ static void telemetry_frame(dsplus_telemetry_t *tel,
     tel->battery_pct = in->battery_pct;
     tel->battery_state = in->battery_state;
     tel->mute = in->mute;
+
+    /* v1.2: report exactly what was injected, so switching a passthrough off
+     * in the UI visibly parks the mini pad and the motion readout. */
+    tel->touch_count = frame->touch_count;
+    tel->touch_x[0] = frame->touch_x[0];
+    tel->touch_y[0] = frame->touch_y[0];
+    tel->touch_x[1] = frame->touch_x[1];
+    tel->touch_y[1] = frame->touch_y[1];
+    for (int i = 0; i < 3; i++) {
+        tel->gyro[i] = frame->gyro[i];
+        tel->accel[i] = frame->accel[i];
+    }
 
     tel->frames = frames;
 }
@@ -1101,7 +1120,7 @@ int main(void)
          * only once the server thread owns the port, so the address it prints
          * is already answering. */
         dsplus_notify_send(DSPLUS_NOTIFY_KEY_NONE,
-                           "%s v1.1 Ready\nWeb UI: port %d", DSPLUS_NAME,
+                           "%s v1.2 Ready\nWeb UI: port %d", DSPLUS_NAME,
                            (int)DSPLUS_WEBUI_PORT);
     } else {
         DSPLUS_LOG("webui: not started, tuning stays file-only");

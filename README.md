@@ -223,6 +223,9 @@ rate line is measured, not assumed.
 | L3 + R3 held 1 s | that pad advances to the next profile slot and persists it (player 1 only writes `active_profile`); both clicks masked while held |
 | Edge Fn + a face button | jumps straight to slots 1-4; the face press is masked from the pad output |
 | Cable pulled | that pad stays registered and reports neutral frames every 50 ms; the other player keeps running |
+| Fingers on the touchpad (v1.2) | both contacts ride through to the virtual pad in the verified `0x1C..0x2F` block, packed so one finger is always slot 0 |
+| Profile has `touch_passthrough=0` | that slot reports no contact at all; the rest of the frame is unchanged |
+| Profile has `imu_passthrough=0` | gyro/accel floats are zero and the orientation stays the identity `(0,0,0,1)` |
 | Controller replugged | input resumes on the existing pad; the log records that no slot was added |
 | Both controllers pulled | both pads idle-submit neutrally and both are rescanned every 100 ms |
 | Payload sent twice | the sender asks the old instance to stop first, then uploads |
@@ -270,6 +273,7 @@ are ignored:
 | `remap2_<source>` | a second button for a chord, or `none` |
 | `turbo_mask`, `toggle_mask` | comma list of standard buttons |
 | `turbo_hz` | 2..25, rapid-fire rate |
+| `touch_passthrough`, `imu_passthrough` | 0/1, default 1 (v1.2) |
 
 Remap sources are `cross circle square triangle l1 r1 l2 r2 l3 r3 create
 options ps touch edge_lb edge_rb edge_fn_l edge_fn_r`; destinations are the
@@ -332,18 +336,21 @@ ELF. Open it from a phone on the same network.
 pad the page is viewing, and adds `"pad"`, `"vpad_user"` / `"vpad_handle"` for
 that pad, plus a compact `"pads"` array (one entry per player: `pad`,
 `connected`, `model`, `firmware`, `active`, `frames`, `vpad_user`,
-`vpad_handle`) and `"toasts_enabled"`.
+`vpad_handle`) and `"toasts_enabled"`. v1.2 adds `"touch"`
+(`count`, `x0`/`y0`, `x1`/`y1`) and `"imu"` (`gx`/`gy`/`gz` in rad/s,
+`ax`/`ay`/`az` in g) for the viewed pad, plus `"pass"` per profile slot.
 
 The page polls every 120 ms and shows a **P1 / P2 switcher** above the profile
 tabs - a dot plus model and slot per player, `Disconnected` when that player has
 no controller - then both stick canvases (inner/outer rings, dim raw dot, bright
-transformed dot, drift coordinates), L2/R2 bars, Edge LB/RB/FnL/FnR state,
-battery percentage/state, mute, the lightbar colour, a live response-curve graph
-per stick that follows the unsaved sliders, the full tuning form per slot with
-Apply & Save / Reset Slot, chord / turbo / toggle controls, Export and Import,
-the calibration wizard, a **TV Toasts: ON/OFF** switch with **Test Toast**, a
-**Rebind Pad** card that shows `Bound User: 0x...` / `handle N` for the viewed
-player, and a Stop button.
+transformed dot, drift coordinates), a **mini 1920x1080 touchpad** with a live
+dot per contact and a one-line **gyro / accel** readout (v1.2), L2/R2 bars, Edge
+LB/RB/FnL/FnR state, battery percentage/state, mute, the lightbar colour, a live
+response-curve graph per stick that follows the unsaved sliders, the full tuning
+form per slot with Apply & Save / Reset Slot, chord / turbo / toggle controls,
+the two passthrough checkboxes, Export and Import, the calibration wizard, a
+**TV Toasts: ON/OFF** switch with **Test Toast**, a **Rebind Pad** card that
+shows `Bound User: 0x...` / `handle N` for the viewed player, and a Stop button.
 
 The server is a single thread with 2 s socket timeouts and a short mutex around
 a small snapshot, so no browser can slow the USB read -> transform -> `/dev/hid`
@@ -358,7 +365,7 @@ a calibration finished, the payload stopped.
 
 | When | Toast |
 | --- | --- |
-| start-up, once the web UI is up | `DualSensePlus+ v1.1 Ready` / `Web UI: port 8899` |
+| start-up, once the web UI is up | `DualSensePlus+ v1.2 Ready` / `Web UI: port 8899` |
 | L3+R3, Edge Fn+face, `POST /api/select` | `DualSensePlus+ [P1]: Slot 1 - FPS Crisp` |
 | controller attached / cable out | `DualSensePlus+ [P1]: DualSense Edge connected` / `... disconnected` |
 | Phase 3B store, lock, or any failure | `DualSensePlus+ [P1]: cal ok - centre stored, NVS LOCKED` |
@@ -377,6 +384,28 @@ means enabled). It is exposed as `"toasts_enabled"` in `GET /api/state` and set
 with `POST /api/toasts` (`enabled=0|1`). `test=1` fires
 `DualSensePlus+ Test Toast` immediately and ignores the switch, because a
 silently dropped test would prove nothing.
+
+## Touchpad and motion passthrough (v1.2)
+
+The virtual pad's `0xA0` report now carries the two touch contacts and both
+motion vectors, at the offsets verified by disassembling `libScePad.sprx`
+(`re/vpad_offsets_report.md`, kept in the repo as the source of truth):
+
+| Block | Offsets | Contents |
+| --- | --- | --- |
+| touch | `0x1C`, `0x20`/`0x24`/`0x26`, `0x28`/`0x2C`/`0x2E` | count, then two contacts: id and X/Y as u16 pairs |
+| orientation | `0x78`..`0x87` | quaternion, always the identity `(0,0,0,1)` |
+| gyro | `0x88`..`0x93` | vector B, angular velocity in rad/s |
+| accel | `0x94`..`0x9F` | vector A, acceleration in g |
+
+The USB report's signed 16-bit gyro counts are scaled by
+`2000 * pi/180 / 32768` (the DS5's +/-2000 deg/s range) and accel counts by
+`1/8192` (its +/-8 g range); libScePad forwards the floats untouched, so this is
+the only place the conversion can happen. Touch contacts are packed into report
+slot 0 then slot 1 with no gaps, and an inactive contact leaves its slot zeroed.
+Bytes the report marks unverified are never written: they stay zero from the
+create path. `touch_passthrough=0` or `imu_passthrough=0` in a slot sends exactly
+the neutral state instead (no contact, zero motion, identity orientation).
 
 ## Calibration (Phase 3B, gated)
 
@@ -442,6 +471,12 @@ send_payload.py           TCP sender, hot-redeploy via /api/shutdown, --follow
   `-lSceUserService` is taken from `samples/browser/Makefile`, and
   `Initialize`, `GetForegroundUser`, `GetInitialUser` and
   `GetLoginUserIdList` were all confirmed exported with `llvm-nm --dynamic`.
+- v1.2 touch / IMU offsets (`0x1C..0x2F`, `0x78..0x9F`): read out of the
+  decrypted `libScePad.sprx` disassembly and written up in
+  `re/vpad_offsets_report.md`; every one of them is a `_Static_assert` in
+  `include/vpad.h`, so a layout change breaks the build. The USB report `0x01`
+  input offsets (gyro 16..21, accel 22..27, touch 33..40) match
+  `hid-playstation.c`.
 
 **Needs a live PS5 to confirm**
 

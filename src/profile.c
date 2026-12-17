@@ -319,6 +319,10 @@ void dsplus_profile_defaults(int slot, dsplus_profile_t *out)
     out->turbo_hz = 10;
     out->toggle_mask = 0;
 
+    /* v1.2: touchpad and IMU passthrough are on for every built-in slot. */
+    out->touch_passthrough = true;
+    out->imu_passthrough = true;
+
     switch (slot) {
     case 1:
         snprintf(out->name, sizeof(out->name), "FPS Crisp");
@@ -482,6 +486,10 @@ size_t dsplus_profile_format(int slot, const dsplus_profile_t *p, char *buf,
         buf_add(buf, cap, &len, "toggle_mask=%s\n", mask);
     }
 
+    buf_add(buf, cap, &len, "touch_passthrough=%d\n",
+            p->touch_passthrough ? 1 : 0);
+    buf_add(buf, cap, &len, "imu_passthrough=%d\n", p->imu_passthrough ? 1 : 0);
+
     return len;
 }
 
@@ -640,6 +648,16 @@ static void apply_kv(dsplus_profile_t *p, const char *key, const char *val)
     }
     if (ieq(key, "toggle_mask")) {
         p->toggle_mask = parse_mask(val);
+        return;
+    }
+
+    /* v1.2 passthrough switches, written by the web UI as 1/0. */
+    if (ieq(key, "touch_passthrough")) {
+        p->touch_passthrough = parse_bool(val, p->touch_passthrough);
+        return;
+    }
+    if (ieq(key, "imu_passthrough")) {
+        p->imu_passthrough = parse_bool(val, p->imu_passthrough);
         return;
     }
 

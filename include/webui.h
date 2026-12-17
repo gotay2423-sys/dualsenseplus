@@ -99,6 +99,16 @@ typedef struct {
     uint32_t vpad_user;
     int32_t  vpad_handle;
 
+    /* v1.2 passthrough as the browser shows it. The touch block is compact:
+     * count plus the two packed contacts, so the mini pad can draw a dot for
+     * each finger without shipping the whole report. Motion is already in
+     * rad/s and g, the same numbers the virtual pad receives. */
+    uint8_t  touch_count;
+    uint16_t touch_x[2];
+    uint16_t touch_y[2];
+    float    gyro[3];
+    float    accel[3];
+
     /* Phase 3B hardware calibration status. cal_busy is true from the moment
      * the input loop picks a request up until dsplus_webui_cal_done(). */
     bool     cal_busy;

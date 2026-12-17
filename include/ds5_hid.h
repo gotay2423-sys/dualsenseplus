@@ -57,6 +57,22 @@ typedef struct {
      * reported as state 3 (unknown/fault) with 0%. */
     uint8_t battery_pct;      /* 0..100                                    */
     uint8_t battery_state;    /* 0 dischg, 1 charging, 2 full, 3 unknown    */
+
+    /* Motion sensor, bytes 16..21 (gyro XYZ) and 22..27 (accel XYZ), each a
+     * little-endian int16. Raw counts only: the scale to rad/s and g lives in
+     * transform.c, because libScePad copies the report floats through with no
+     * conversion of its own. */
+    int16_t gyro_x, gyro_y, gyro_z;
+    int16_t accel_x, accel_y, accel_z;
+
+    /* Touchpad contacts, bytes 33..36 (slot 0) and 37..40 (slot 1). active is
+     * the inverted high bit of the first byte; X/Y are 12-bit fields already
+     * clamped to the 1920x1080 pad. The physical slot index is kept so the
+     * transform can drop inactive contacts and pack the rest. */
+    bool     touch_active[2];
+    uint8_t  touch_id[2];
+    uint16_t touch_x[2];      /* 0..1919                                    */
+    uint16_t touch_y[2];      /* 0..1079                                    */
 } dsplus_input_t;
 
 /* Feature report 0x20, "firmware info", 64 bytes. */

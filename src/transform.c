@@ -23,6 +23,18 @@
 /* Below this many usable samples a stick falls back to dead centre. */
 #define DSPLUS_MIN_SAMPLES     8
 
+/* ---- v1.2 motion scaling ------------------------------------------------
+ *
+ * The DS5 USB report carries signed 16-bit counts, and libScePad forwards the
+ * floats to the kernel without touching them, so the conversion to real units
+ * has to happen here. A DS5 gyro is configured for +/-2000 deg/s and an accel
+ * for +/-8 g, so one count is 2000/32768 deg/s (in radians) or 1/8192 g.
+ */
+#define DSPLUS_GYRO_DEG_PER_COUNT  2000.0f
+#define DSPLUS_DEG_TO_RAD          0.017453292519943295f   /* pi / 180 */
+#define DSPLUS_GYRO_SCALE          (DSPLUS_GYRO_DEG_PER_COUNT * DSPLUS_DEG_TO_RAD / 32768.0f)
+#define DSPLUS_ACCEL_SCALE         (1.0f / 8192.0f)
+
 static uint32_t isqrt32(uint32_t v)
 {
     if (v == 0)
@@ -655,6 +667,39 @@ bool dsplus_transform_apply(dsplus_transform_t *t, const dsplus_input_t *in,
     tune_stick(&t->profile.rs, clamp_int(centre_x, 0, 255),
                clamp_int(centre_y, 0, 255), in->rx, in->ry,
                &frame.right_stick_x, &frame.right_stick_y);
+
+    /* ---- v1.2 touchpad and IMU passthrough ------------------------------
+     *
+     * Contacts are packed into the report's two slots in order, so a single
+     * finger always lands in slot 0 whichever physical slot the firmware read
+     * it from. Inactive contacts leave their slot zeroed. A disabled switch
+     * produces exactly the neutral state: no contact, no rotation.
+     */
+    if (t->profile.touch_passthrough) {
+        for (int i = 0; i < 2; i++) {
+            if (!in->touch_active[i])
+                continue;
+
+            int slot = frame.touch_count;
+
+            if (slot >= 2)
+                break;
+
+            frame.touch_id[slot] = in->touch_id[i];
+            frame.touch_x[slot] = in->touch_x[i];
+            frame.touch_y[slot] = in->touch_y[i];
+            frame.touch_count++;
+        }
+    }
+
+    if (t->profile.imu_passthrough) {
+        frame.gyro[0] = (float)in->gyro_x * DSPLUS_GYRO_SCALE;
+        frame.gyro[1] = (float)in->gyro_y * DSPLUS_GYRO_SCALE;
+        frame.gyro[2] = (float)in->gyro_z * DSPLUS_GYRO_SCALE;
+        frame.accel[0] = (float)in->accel_x * DSPLUS_ACCEL_SCALE;
+        frame.accel[1] = (float)in->accel_y * DSPLUS_ACCEL_SCALE;
+        frame.accel[2] = (float)in->accel_z * DSPLUS_ACCEL_SCALE;
+    }
 
     *out = frame;
     return profile_changed;

@@ -12,7 +12,8 @@ through **two persistent `/dev/hid` virtual pads**.
 
 Phase 0 is hardware-confirmed. Everything after it (1000 Hz poll, LEDs, NVS status, adaptive
 triggers, battery/mute, curve preview, chords/turbo/toggle, export/import, two players, v1.1a
-TV toasts) is code-complete and builds clean but has **not** run on hardware yet.
+TV toasts, v1.2 touchpad + IMU passthrough) is code-complete and builds clean but has **not**
+run on hardware yet.
 
 ## Hard rules (do not vary)
 
@@ -49,7 +50,7 @@ TV toasts) is code-complete and builds clean but has **not** run on hardware yet
 3. Never pass `crt1.o` (→ `duplicate symbol: __crt_syscall`).
 
 ```
-make            # -> out/dualsenseplus.elf            (418,784 B, zero warnings)
+make            # -> out/dualsenseplus.elf            (420,744 B, zero warnings)
 make strip      # -> out/dualsenseplus.stripped.elf   (247,120 B)
 make clean
 python3 send_payload.py out/dualsenseplus.elf --follow
@@ -71,14 +72,14 @@ Link line, for reference:
 | `src/dsplus_log.c` | klog + stdout + `/data` log fan-out, per-line flush, hard **2 MB** file cap per launch (then klog/stdout only) |
 | `src/dsplus_notify.c` | TV toasts: `sceKernelSendNotificationRequest()` on one worker thread, bounded 8 x 160 queue, per-pad 250 ms coalescing, `toasts_enabled` in `settings.cfg` |
 | `src/usb_ugen.c` | ugen scan, config-descriptor walk to the HID interface (class 0x03), driver query/detach/claim, interrupt endpoint open, `USB_DO_REQUEST` wrappers; `dsplus_ugen_open_excluding()` skips a node the other player owns |
-| `src/ds5_hid.c` | report 0x01 parse (sticks, buttons, battery), feature 0x20 GET, read-only NVS status query (`0x80`/`0x81`), feature trylock + handle poisoning, Output report `0x02` (lightbar, player LEDs, L2/R2 adaptive triggers); Phase 3B calibration block (`0x82`/`0x83` + the `0x80` unlock/lock pair) |
-| `src/profile.c` | four profile slots under `/data/dualsenseplus/profiles/`, defaults, clamped key=value load/save, `dsplus_profile_format()` (one formatter for files and `GET /api/export`), chords (`remap2_*`), `turbo_*`, `toggle_mask` |
-| `src/transform.c` | per-pad drift baseline, deadzone/outer/centre + six curves, trigger envelope, 18-source remap + chords, turbo, hold-toggle, L3+R3 cycle, Edge Fn+face shortcut; `persist_active` decides who may rewrite `active_profile` |
+| `src/ds5_hid.c` | report 0x01 parse (sticks, buttons, battery, v1.2 gyro/accel `16..27` and touch `33..40`), feature 0x20 GET, read-only NVS status query (`0x80`/`0x81`), feature trylock + handle poisoning, Output report `0x02` (lightbar, player LEDs, L2/R2 adaptive triggers); Phase 3B calibration block (`0x82`/`0x83` + the `0x80` unlock/lock pair) |
+| `src/profile.c` | four profile slots under `/data/dualsenseplus/profiles/`, defaults, clamped key=value load/save, `dsplus_profile_format()` (one formatter for files and `GET /api/export`), chords (`remap2_*`), `turbo_*`, `toggle_mask`, v1.2 `touch_passthrough`/`imu_passthrough` |
+| `src/transform.c` | per-pad drift baseline, deadzone/outer/centre + six curves, trigger envelope, 18-source remap + chords, turbo, hold-toggle, L3+R3 cycle, Edge Fn+face shortcut, v1.2 touch packing + gyro/accel scaling; `persist_active` decides who may rewrite `active_profile` |
 | `src/vpad.c` | per-instance `/dev/hid` add/insert/del: every field lives in the caller's `dsplus_vpad_t`, so two pads never share a handle; `dsplus_vpad_resolve_user()` binds each pad through SceUserService (v1.1c) |
 | `src/webui.c` | one pthread HTTP/1.1 server on `0.0.0.0:8899`, per-pad telemetry snapshot, `/api/state`, `/api/pad`, `/api/rebind`, `/api/select`, `/api/save`, `/api/reset`, `/api/export`, `/api/calibrate`, `/api/toasts`, `/api/shutdown` |
 | `include/webui.h` | telemetry struct, `publish_pad`/`sync_pad`/`take_cal`/`cal_done`/`take_rebind_mask` API, calibration op enum |
-| `include/webui_html.h` | the whole UI (HTML/CSS/JS, 83.5 KB) compiled in as one string, including the P1/P2 switcher and the Rebind Pad card |
-| `include/vpad.h` | `dsplus_vpad_t` (fd, handle, active, add_calls, bound_user, report), `dsplus_login_user_list_t`, `DSPLUS_VPAD_USER_P1/_P2`, `dsplus_vpad_resolve_user()` |
+| `include/webui_html.h` | the whole UI (HTML/CSS/JS, 84.6 KB) compiled in as one string, including the P1/P2 switcher, the Rebind Pad card and the v1.2 mini touchpad + motion readout |
+| `include/vpad.h` | `dsplus_vpad_t` (fd, handle, active, add_calls, bound_user, report), the `0xA0` report struct with an `offsetof` assert per verified field, `dsplus_login_user_list_t`, `DSPLUS_VPAD_USER_P1/_P2`, `dsplus_vpad_resolve_user()` |
 | `include/dsplus_config.h` | identity, paths, timings, `DSPLUS_MAX_PADS 2`, `DSPLUS_SETTINGS_PATH`, `DSPLUS_LOG` macro |
 | `include/dsplus_notify.h` | toast queue/worker API, `DSPLUS_NOTIFY_KEY_NONE`, queue and timing constants |
 | `send_payload.py` | TCP sender; probes 8899 and POSTs `/api/shutdown` before uploading (`--no-stop` skips it), `--follow` streams payload stdout |
@@ -127,7 +128,7 @@ blocking call into the shell UI, so it is **never** made from the input loop:
 4. **ABI** - `{ char useless1[45]; char message[3075]; }`, `memset` first, always passed as
    `(0, &req, sizeof(req), 0)`. Verified against `samples/hello_world/main.c`. (The
    `samples/notify` JSON API is *not* used.)
-5. **Hooks** - startup (`DualSensePlus+ v1.1 Ready` / `Web UI: port 8899`, only after
+5. **Hooks** - startup (`DualSensePlus+ v1.2 Ready` / `Web UI: port 8899`, only after
    `dsplus_webui_start()` returned 0), controller connect/disconnect on a real state change
    only, slot change from `dsplus_transform_apply()`, the loop's web-driven slot branch and
    `/api/select`, and Phase 3B calibration only for a store, a lock change or a failure.
@@ -137,6 +138,34 @@ blocking call into the shell UI, so it is **never** made from the input loop:
    (default 1, missing/unreadable means on; a rewrite preserves any other lines). Exposed as
    `"toasts_enabled"` in `/api/state`, set by `POST /api/toasts`. Turning it off also empties
    the queue so no queued toast appears afterwards; `test=1` ignores the switch on purpose.
+
+## Touchpad + IMU passthrough (v1.2)
+
+The virtual pad report now carries the two touch contacts and both motion vectors, at the
+offsets read out of the decrypted `libScePad.sprx` (`re/vpad_offsets_report.md` is the source of
+truth; it stays in the repo). libScePad copies these floats into `ScePadData` **without scaling**,
+so every conversion lives in this project:
+
+1. **Parse** (`src/ds5_hid.c`) - gyro int16 LE at `16..21`, accel at `22..27`, two 4-byte touch
+   contacts at `33..36` / `37..40`. Contact present = `(b[0] & 0x80) == 0`; `id = b[0] & 0x7F`;
+   `x = b[1] | ((b[2] & 0x0F) << 8)` clamped 0..1919 and `y = (b[2] >> 4) | (b[3] << 4)` clamped
+   0..1079. The 64-byte length and report-id `0x01` checks are untouched.
+2. **Scale + pack** (`src/transform.c`) - gyro `raw * (2000 * pi/180 / 32768)` rad/s, accel
+   `raw / 8192` g. Active contacts are packed into frame slot 0 then slot 1 with no gaps; unused
+   slots stay zero. When `touch_passthrough=0` / `imu_passthrough=0` the frame keeps the neutral
+   state (count 0, zero motion).
+3. **Submit** (`src/vpad.c`) - touches only the verified fields: count `0x1C`, contacts at
+   `0x20/0x24/0x26` and `0x28/0x2C/0x2E`, orientation `0x78..0x87` and gyro/accel `0x88..0x9F`.
+   Accel `0x98/0x9C` are written explicitly: the old submit path wrote only eight floats and
+   would have left A.y/A.z stale. Orientation is always the identity `(0,0,0,1)` because the DS5
+   report has no quaternion, and every byte the layout marks unverified stays zero from
+   `dsplus_vpad_create()`.
+4. **Guards** (`include/vpad.h`) - `_Static_assert(sizeof == 0xA0)` plus one `offsetof` assert
+   per verified field, so a layout drift breaks the build instead of shifting the kernel's data.
+5. **UI** - the Live Monitor gained a mini 1920x1080 touchpad with a dot per contact and a
+   one-line gyro/accel readout; Profile & System gained the two checkboxes. `GET /api/state` adds
+   `"touch"` and `"imu"` for the viewed pad and `"pass"` per slot; both keys ride the normal
+   `key=value` save path (`touch_passthrough`, `imu_passthrough`).
 
 ## User binding (v1.1c)
 
@@ -225,7 +254,9 @@ from `samples/browser/Makefile`. All five symbols were confirmed exported with
    L2/R2 bars, Edge LB/RB/FnL/FnR, battery, mute, lightbar colour, a live response-curve graph
    per stick, the full tuning form per slot, chord/turbo/toggle controls, Export/Import, the
    calibration wizard, a **TV Toasts: ON/OFF** switch with **Test Toast**, a **Rebind Pad** card
-   with a live `Bound User: 0x...` / `handle N` readout, and a Stop button.
+   with a live `Bound User: 0x...` / `handle N` readout, a Stop button, and (v1.2) a mini
+   1920x1080 touchpad with a live dot per contact, a one-line gyro/accel readout, and the two
+   passthrough checkboxes under Profile & System.
 5. **Threading rules** — `dsplus_profile_load()` has a `static` scratch buffer, so only the
    input thread ever calls it; the web thread loads all four slots once *before* it starts, and
    save/reset work on stack copies. `publish_pad()` refuses to mirror a pad's profile or slot
@@ -274,7 +305,11 @@ after a Finish even when the store failed.
 - vdev descriptor 168 B: proto off `0x00` = 3, user off `0x1C`, class off `0x20` = 1; user
   `1` for player 1, `2` for player 2.
 - vpad report `0xA0` packed: buttons `0x0C`, sticks `0x10`–`0x13`, l2 `0x14`, r2 `0x15`,
-  active `0x17`, floats `0x78`.
+  active `0x17`, touch count `0x1C`, contacts `0x20`/`0x24`/`0x26` + `0x28`/`0x2C`/`0x2E`,
+  orientation `0x78`–`0x87`, gyro (vector B) `0x88`–`0x93`, accel (vector A) `0x94`–`0x9F`.
+  Each offset is an `offsetof` assert in `include/vpad.h`.
+- DS5 input report `0x01` motion/touch: gyro int16 LE `16..21`, accel `22..27`, touch contacts
+  `33..36` / `37..40` (active = `b[0] & 0x80` clear), same as `hid-playstation.c`.
 - DS5 input report `0x01` = 64 B: lx1 ly2 rx3 ry4 l2 5 r2 6 seq 7 buttons[0..3] 8..11, hat low
   nibble, square b4/cross b5/circle b6/triangle b7, PS b0/touchpad b1/**mute b2**, Edge FN b4/b5.
   **Byte 53 = battery:** low nibble 0..10 fuel level, high nibble 0 discharging / 1 charging /
@@ -311,6 +346,9 @@ after a Finish even when the store failed.
   (`80 03 03` with id in `wValue` — if rejected, send `03 03`, 2-byte length); no BT `0x53` CRC
   over USB; `0x81` latency vs the 40 ms settle; vpad `active`/`orient_w` acceptance; stick Y
   direction (`src/transform.c`, tune_stick) if inverted.
+- v1.2: that games see the injected touch contacts at `0x20`/`0x28` and read the two motion
+  vectors with the expected sign and magnitude (a still pad face up should be about `1 g` on
+  accel Z and near `0 rad/s` on the gyro).
 - Web UI: confirm `socket`/`bind`/`accept`/`poll`/`pthread_create` really are serviced by
   `libkernel_web.so` on 13.60, that the payload host is reachable on 8899 from a phone, and that
   a browser disconnect never disturbs the input loop.

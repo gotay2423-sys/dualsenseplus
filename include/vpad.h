@@ -19,6 +19,7 @@
 #define DSPLUS_VPAD_H
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 #define DSPLUS_HID_ADD_DEVICE   0xC018482AUL  /* _IOWR('H', 0x2A, 24) */
@@ -59,11 +60,28 @@ typedef struct {
     uint32_t pad2;
 } dsplus_hid_del_request_t;
 
+/* One touch contact inside the report: id, three zero bytes, then the X/Y pair
+ * as two little-endian u16 (X first). libScePad reads the pair as one u32. */
+typedef struct __attribute__((packed)) {
+    uint8_t  id;            /* 0x00: contact id, 0..127 */
+    uint8_t  reserved[3];   /* 0x01 */
+    uint16_t x;             /* 0x04: 0..1919 */
+    uint16_t y;             /* 0x06: 0..1079 */
+} dsplus_vpad_touch_t;
+
+_Static_assert(sizeof(dsplus_vpad_touch_t) == 8,
+               "one touch contact is eight bytes wide");
+
 /* What the kernel reads. NOT a ScePadData: these are the offsets libScePad
  * copies ScePadData fields to. Sticks use PlayStation convention
- * (0..255, centre 128, Y increasing downwards). */
+ * (0..255, centre 128, Y increasing downwards).
+ *
+ * v1.2: 0x1C..0x2F carries the touchpad block (count, then two contacts) and
+ * 0x88..0x9F the two three-float motion vectors. Everything the verified
+ * layout leaves unused stays an explicitly named, zero-filled reserved field,
+ * so no byte is ever written by accident. */
 typedef struct __attribute__((packed)) {
-    uint8_t  reserved0[0x0C];
+    uint8_t  reserved0[0x0C];  /* 0x00: opaque, forwarded untouched        */
     uint32_t buttons;          /* 0x0C: SCE_PAD_BUTTON_* */
     uint8_t  left_stick_x;     /* 0x10 */
     uint8_t  left_stick_y;     /* 0x11 */
@@ -71,19 +89,56 @@ typedef struct __attribute__((packed)) {
     uint8_t  right_stick_y;    /* 0x13 */
     uint8_t  l2_analog;        /* 0x14 */
     uint8_t  r2_analog;        /* 0x15 */
-    uint8_t  reserved1;        /* 0x16 */
+    uint8_t  reserved1;        /* 0x16: never written */
     uint8_t  active;           /* 0x17: libScePad always writes 1 */
-    uint8_t  reserved2[0x60];  /* 0x18 */
-    float    orient_x;         /* 0x78: motion block, eight floats */
-    float    orient_y;
-    float    orient_z;
-    float    orient_w;
-    float    motion_rest[4];   /* 0x88 */
-    uint8_t  reserved3[0x08];  /* 0x98 */
+    uint8_t  reserved2[0x04];  /* 0x18: never written */
+    uint8_t  touch_count;      /* 0x1C: 0..2 active contacts */
+    uint8_t  reserved3[0x03];  /* 0x1D */
+    dsplus_vpad_touch_t touch[2]; /* 0x20, 0x28 */
+    uint8_t  reserved4[0x48];  /* 0x30: never written */
+    float    orient_x;         /* 0x78: qX */
+    float    orient_y;         /* 0x7C: qY */
+    float    orient_z;         /* 0x80: qZ */
+    float    orient_w;         /* 0x84: qW, 1.0 = identity */
+    float    gyro_x;           /* 0x88: vector B.x, rad/s */
+    float    gyro_y;           /* 0x8C: vector B.y */
+    float    gyro_z;           /* 0x90: vector B.z */
+    float    accel_x;          /* 0x94: vector A.x, g */
+    float    accel_y;          /* 0x98: vector A.y */
+    float    accel_z;          /* 0x9C: vector A.z */
 } dsplus_vpad_report_t;
 
 _Static_assert(sizeof(dsplus_vpad_report_t) == 0xA0,
                "kernel reads a 0xA0-byte report");
+
+/* Every offset above is the verified one; a layout change has to break the
+ * build here rather than silently shift a field the kernel reads. */
+_Static_assert(offsetof(dsplus_vpad_report_t, buttons)      == 0x0C, "buttons @0x0C");
+_Static_assert(offsetof(dsplus_vpad_report_t, left_stick_x) == 0x10, "LS X @0x10");
+_Static_assert(offsetof(dsplus_vpad_report_t, left_stick_y) == 0x11, "LS Y @0x11");
+_Static_assert(offsetof(dsplus_vpad_report_t, right_stick_x) == 0x12, "RS X @0x12");
+_Static_assert(offsetof(dsplus_vpad_report_t, right_stick_y) == 0x13, "RS Y @0x13");
+_Static_assert(offsetof(dsplus_vpad_report_t, l2_analog)    == 0x14, "L2 @0x14");
+_Static_assert(offsetof(dsplus_vpad_report_t, r2_analog)    == 0x15, "R2 @0x15");
+_Static_assert(offsetof(dsplus_vpad_report_t, active)       == 0x17, "active @0x17");
+_Static_assert(offsetof(dsplus_vpad_report_t, touch_count)  == 0x1C, "touch count @0x1C");
+_Static_assert(offsetof(dsplus_vpad_report_t, touch)        == 0x20, "touch[0] @0x20");
+_Static_assert(offsetof(dsplus_vpad_report_t, touch[0].id)  == 0x20, "touch[0].id @0x20");
+_Static_assert(offsetof(dsplus_vpad_report_t, touch[0].x)   == 0x24, "touch[0].x @0x24");
+_Static_assert(offsetof(dsplus_vpad_report_t, touch[0].y)   == 0x26, "touch[0].y @0x26");
+_Static_assert(offsetof(dsplus_vpad_report_t, touch[1].id)  == 0x28, "touch[1].id @0x28");
+_Static_assert(offsetof(dsplus_vpad_report_t, touch[1].x)   == 0x2C, "touch[1].x @0x2C");
+_Static_assert(offsetof(dsplus_vpad_report_t, touch[1].y)   == 0x2E, "touch[1].y @0x2E");
+_Static_assert(offsetof(dsplus_vpad_report_t, orient_x)     == 0x78, "qX @0x78");
+_Static_assert(offsetof(dsplus_vpad_report_t, orient_y)     == 0x7C, "qY @0x7C");
+_Static_assert(offsetof(dsplus_vpad_report_t, orient_z)     == 0x80, "qZ @0x80");
+_Static_assert(offsetof(dsplus_vpad_report_t, orient_w)     == 0x84, "qW @0x84");
+_Static_assert(offsetof(dsplus_vpad_report_t, gyro_x)       == 0x88, "B.x @0x88");
+_Static_assert(offsetof(dsplus_vpad_report_t, gyro_y)       == 0x8C, "B.y @0x8C");
+_Static_assert(offsetof(dsplus_vpad_report_t, gyro_z)       == 0x90, "B.z @0x90");
+_Static_assert(offsetof(dsplus_vpad_report_t, accel_x)      == 0x94, "A.x @0x94");
+_Static_assert(offsetof(dsplus_vpad_report_t, accel_y)      == 0x98, "A.y @0x98");
+_Static_assert(offsetof(dsplus_vpad_report_t, accel_z)      == 0x9C, "A.z @0x9C");
 
 /* One registered virtual DualSense. Zero it with dsplus_vpad_init() before
  * first use; every other call takes the instance it should act on. */
@@ -123,7 +178,9 @@ typedef struct {
 #define DSPLUS_PAD_TOUCH     0x00100000u
 #define DSPLUS_PAD_CREATE    0x00200000u
 
-/* One transformed frame, ready for the kernel. */
+/* One transformed frame, ready for the kernel. The touch slots are already
+ * packed (active contacts in slot 0 then slot 1, no gaps) and the motion
+ * values are already in rad/s and g, so dsplus_vpad_submit() only copies. */
 typedef struct {
     uint32_t buttons;
     uint8_t  left_stick_x;
@@ -132,6 +189,14 @@ typedef struct {
     uint8_t  right_stick_y;
     uint8_t  l2_analog;
     uint8_t  r2_analog;
+
+    uint8_t  touch_count;      /* 0..2                                   */
+    uint8_t  touch_id[2];
+    uint16_t touch_x[2];       /* 0..1919                                */
+    uint16_t touch_y[2];       /* 0..1079                                */
+
+    float    gyro[3];          /* rad/s, vector B                        */
+    float    accel[3];         /* g, vector A                            */
 } dsplus_pad_frame_t;
 
 /* Zero the instance: no fd, no handle, not active. */

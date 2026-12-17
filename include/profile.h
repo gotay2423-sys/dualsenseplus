@@ -119,6 +119,12 @@ typedef struct {
     uint16_t              turbo_mask;
     int                   turbo_hz;      /* 2..25, default 10                */
     uint16_t              toggle_mask;
+
+    /* v1.2 passthrough, both on by default. Off means the virtual pad keeps
+     * reporting no touch contact / a still sensor for this slot, which is what
+     * a game that misreads the injected data wants. */
+    bool                  touch_passthrough;
+    bool                  imu_passthrough;
 } dsplus_profile_t;
 
 /* Built-in profile for a slot: 0 Default, 1 FPS Crisp, 2 Anti-Drift,

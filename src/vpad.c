@@ -266,6 +266,31 @@ int dsplus_vpad_submit(dsplus_vpad_t *vp, const dsplus_pad_frame_t *frame)
     vp->report.r2_analog     = frame->r2_analog;
     vp->report.active        = 1;
 
+    /* Touch and IMU are copied field by field: the report's unused bytes are
+     * never touched, so they stay at the zero the create path left there. */
+    vp->report.touch_count = (frame->touch_count > 2) ? 2 : frame->touch_count;
+
+    for (int i = 0; i < 2; i++) {
+        vp->report.touch[i].id = frame->touch_id[i];
+        vp->report.touch[i].x  = frame->touch_x[i];
+        vp->report.touch[i].y  = frame->touch_y[i];
+    }
+
+    vp->report.gyro_x  = frame->gyro[0];
+    vp->report.gyro_y  = frame->gyro[1];
+    vp->report.gyro_z  = frame->gyro[2];
+    vp->report.accel_x = frame->accel[0];
+    vp->report.accel_y = frame->accel[1];
+    vp->report.accel_z = frame->accel[2];
+
+    /* The DS5 report carries no orientation sample, so the quaternion is the
+     * identity every frame. Written explicitly so a reused report buffer can
+     * never hand the system a stale rotation. */
+    vp->report.orient_x = 0.0f;
+    vp->report.orient_y = 0.0f;
+    vp->report.orient_z = 0.0f;
+    vp->report.orient_w = 1.0f;
+
     dsplus_hid_request_t req;
     memset(&req, 0, sizeof(req));
     req.cmd  = (uint32_t)vp->handle;

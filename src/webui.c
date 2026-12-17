@@ -413,9 +413,12 @@ static size_t json_profile(char *out, size_t cap, size_t len, int slot,
 
     len = jadd(out, cap, len,
                "],\"turbo\":{\"mask\":%u,\"hz\":%d},"
-               "\"toggle\":{\"mask\":%u}}",
+               "\"toggle\":{\"mask\":%u},"
+               "\"pass\":{\"touch\":%s,\"imu\":%s}}",
                (unsigned)p->turbo_mask, p->turbo_hz,
-               (unsigned)p->toggle_mask);
+               (unsigned)p->toggle_mask,
+               p->touch_passthrough ? "true" : "false",
+               p->imu_passthrough ? "true" : "false");
 
     return len;
 }
@@ -499,6 +502,21 @@ static size_t build_state_json(char *out, size_t cap)
                tel.nvs_valid ? "true" : "false",
                tel.nvs_locked ? "true" : "false",
                (unsigned)tel.nvs_raw);
+
+    /* v1.2 passthrough readout: the packed touch contacts as injected, and the
+     * motion vectors in rad/s and g. Kept compact so the 1 Hz-ish poll stays
+     * cheap on a phone. */
+    len = jadd(out, cap, len,
+               "\"touch\":{\"count\":%u,\"x0\":%u,\"y0\":%u,\"x1\":%u,\"y1\":%u},",
+               (unsigned)tel.touch_count,
+               (unsigned)tel.touch_x[0], (unsigned)tel.touch_y[0],
+               (unsigned)tel.touch_x[1], (unsigned)tel.touch_y[1]);
+
+    len = jadd(out, cap, len,
+               "\"imu\":{\"gx\":%.3f,\"gy\":%.3f,\"gz\":%.3f,"
+               "\"ax\":%.3f,\"ay\":%.3f,\"az\":%.3f},",
+               (double)tel.gyro[0], (double)tel.gyro[1], (double)tel.gyro[2],
+               (double)tel.accel[0], (double)tel.accel[1], (double)tel.accel[2]);
 
     /* User binding of the viewed pad: the SceUserService id its /dev/hid
      * device was registered under and the kernel handle it got back. */

@@ -159,6 +159,12 @@ static uint16_t le16(const uint8_t *p)
     return (uint16_t)(p[0] | (p[1] << 8));
 }
 
+/* The motion samples are signed; the cast is what makes 0xFFFF read -1. */
+static int16_t le16s(const uint8_t *p)
+{
+    return (int16_t)le16(p);
+}
+
 static uint32_t le32(const uint8_t *p)
 {
     return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
@@ -214,6 +220,36 @@ int dsplus_hid_parse(const uint8_t *buf, int len, dsplus_input_t *out)
     out->fn2          = (out->buttons[2] & 0x20) != 0;
     out->left_paddle  = (out->buttons[2] & 0x40) != 0;
     out->right_paddle = (out->buttons[2] & 0x80) != 0;
+
+    /* Motion: gyro at 16..21, accel at 22..27, both int16 LE. hid-playstation
+     * reads the same six words; nothing is rescaled here. */
+    out->gyro_x  = le16s(&buf[16]);
+    out->gyro_y  = le16s(&buf[18]);
+    out->gyro_z  = le16s(&buf[20]);
+    out->accel_x = le16s(&buf[22]);
+    out->accel_y = le16s(&buf[24]);
+    out->accel_z = le16s(&buf[26]);
+
+    /* Touchpad: two 4-byte contacts at 33 and 37. A contact is present while
+     * bit 7 of its first byte is clear, which is how the firmware marks a
+     * lifted finger. X and Y are 12-bit; they are clamped to the pad instead
+     * of trusted, so a noisy report cannot place a dot outside 1920x1080. */
+    for (int i = 0; i < 2; i++) {
+        const uint8_t *tp = &buf[33 + i * 4];
+        int x = (int)(tp[1] | ((tp[2] & 0x0F) << 8));
+        int y = (int)((tp[2] >> 4) | (tp[3] << 4));
+
+        out->touch_active[i] = (tp[0] & 0x80) == 0;
+        out->touch_id[i] = (uint8_t)(tp[0] & 0x7F);
+
+        if (x > 1919)
+            x = 1919;
+        if (y > 1079)
+            y = 1079;
+
+        out->touch_x[i] = (uint16_t)x;
+        out->touch_y[i] = (uint16_t)y;
+    }
 
     /* Battery: byte 53 packs a 4-bit charge state over a 4-bit fuel level.
      * Level 10 is kept as 100% rather than 105, and an unrecognised state is
