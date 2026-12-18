@@ -206,4 +206,8 @@ bool dsplus_webui_take_rumble(int pad, uint8_t *left, uint8_t *right,
 /* Pop a queued output preview for `pad`. Returns true when one was pending. */
 bool dsplus_webui_take_preview(int pad, dsplus_preview_t *out);
 
+/* v1.6 global slot-switch haptic pulse preference (default true), persisted in
+ * /data/dualsenseplus/settings.cfg alongside toasts_enabled. */
+bool dsplus_webui_slot_haptic_enabled(void);
+
 #endif /* DSPLUS_WEBUI_H */

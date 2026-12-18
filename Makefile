@@ -33,7 +33,8 @@ HDRS := include/dsplus_config.h \
         include/transform.h \
         include/vpad.h \
         include/webui.h \
-        include/webui_html.h
+        include/webui_html.h \
+        include/webui_icon.h
 
 CC := $(PS5_PAYLOAD_SDK)/win/bin/clang.exe
 

@@ -114,7 +114,7 @@ make strip      # -> out/dualsenseplus.stripped.elf
 make clean
 ```
 
-Current sizes: **509,184 B** unstripped, **312,656 B** stripped.
+Current sizes: **537,128 B** unstripped, **329,040 B** stripped.
 
 ## Send, and hot redeploy
 
@@ -225,6 +225,7 @@ rate line is measured, not assumed.
 | `POST /api/rumble` (v1.4) | one 48-byte report 0x02 with the requested motor levels; the input loop writes it and stops the motors itself at the deadline, on disconnect, or on shutdown |
 | `POST /api/preview` (v1.4) | lightbar and trigger blocks of a report 0x02 built from the form, applied in RAM; the slot file and the running profile are untouched |
 | Live UI telemetry & presets (v1.5) | two-tone PS5 DualSense SVG with live RGB lightbar & player LEDs, clickable Button Inspector (jumps straight to Buttons remap row), 6-chip Live Input Tape, real per-pad USB polling rate (`"hz"` in `/api/live` & `/api/state`) + client UI latency pill, 4 unsaved Quick Presets (`Stock`, `FPS Crisp`, `Anti-Drift`, `Hair-Trigger`), and mobile `Both \| Sticks \| Pad` switcher |
+| TV Mode, PWA, Bundle & Haptics (v1.6) | PS5 TV Controller Navigation Mode (auto-enabled on `PlayStation 5` UA + manual toggle, Keyboard + HTML5 Gamepad API, focus ring, bottom legend bar), iPhone standalone PWA (`/manifest.json`, embedded 180x180 PNG at `/apple-touch-icon.png`), all-4-slots bundle backup/restore (`GET/POST /api/bundle`), and 90 ms slot-switch haptic pulse (`POST /api/haptic`, persisted as `slot_haptic` in `settings.cfg`) |
 | L3 + R3 held 1 s | that pad advances to the next profile slot and persists it (player 1 only writes `active_profile`); both clicks masked while held |
 | Edge Fn + a face button | jumps straight to slots 1-4; the face press is masked from the pad output |
 | Cable pulled | that pad stays registered and reports neutral frames every 50 ms; the other player keeps running |

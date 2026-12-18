@@ -24,6 +24,7 @@
 #include "webui.h"
 
 #include <errno.h>
+#include <fcntl.h>
 #include <math.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -45,10 +46,11 @@
 #include "dsplus_notify.h"
 #include "transform.h"
 #include "webui_html.h"
+#include "webui_icon.h"
 
-#define DSPLUS_WEBUI_REQ_MAX   12288
-#define DSPLUS_WEBUI_BODY_MAX  8192
-#define DSPLUS_WEBUI_JSON_MAX  10240
+#define DSPLUS_WEBUI_REQ_MAX   20480
+#define DSPLUS_WEBUI_BODY_MAX  16384
+#define DSPLUS_WEBUI_JSON_MAX  16384
 #define DSPLUS_WEBUI_POLL_MS   200   /* accept() wake-up granularity        */
 
 typedef struct {
@@ -107,6 +109,9 @@ typedef struct {
     /* Monotonic revision of everything /api/live does not carry, so a 30 ms
      * live poll only pulls the full state document when something moved. */
     uint32_t           rev;
+
+    /* v1.6 global preference: subtle 90 ms haptic pulse on slot switch. */
+    bool               slot_haptic;
 } dsplus_webui_state_t;
 
 static dsplus_webui_state_t g_state;
@@ -222,23 +227,32 @@ static void send_all(int fd, const char *buf, size_t len)
     }
 }
 
-static void respond(int fd, int code, const char *status, const char *ctype,
-                    const char *body, size_t blen)
+static void respond_extra(int fd, int code, const char *status,
+                          const char *ctype, const char *extra_hdrs,
+                          const void *body, size_t blen)
 {
-    char hdr[320];
+    char hdr[512];
     int n = snprintf(hdr, sizeof(hdr),
                      "HTTP/1.1 %d %s\r\n"
                      "Content-Type: %s\r\n"
                      "Content-Length: %u\r\n"
-                     "Cache-Control: no-store\r\n"
+                     "%s"
                      "Connection: close\r\n"
                      "\r\n",
-                     code, status, ctype, (unsigned)blen);
+                     code, status, ctype, (unsigned)blen,
+                     extra_hdrs ? extra_hdrs : "Cache-Control: no-store\r\n");
 
     if (n > 0)
         send_all(fd, hdr, (size_t)n);
     if (body && blen)
-        send_all(fd, body, blen);
+        send_all(fd, (const char *)body, blen);
+}
+
+static void respond(int fd, int code, const char *status, const char *ctype,
+                    const char *body, size_t blen)
+{
+    respond_extra(fd, code, status, ctype, "Cache-Control: no-store\r\n",
+                  body, blen);
 }
 
 static void respond_json(int fd, int code, const char *status, const char *body)
@@ -547,6 +561,7 @@ static size_t build_state_json(char *out, size_t cap)
     int active;
     int view;
     bool toasts;
+    bool slot_haptic;
     bool circ_on;
     bool circ_out;
     uint32_t rev;
@@ -565,6 +580,7 @@ static size_t build_state_json(char *out, size_t cap)
     circ_on = g_state.circ_on[view];
     circ_out = g_state.circ_out[view];
     rev = g_state.rev;
+    slot_haptic = g_state.slot_haptic;
     pthread_mutex_unlock(&g_state.lock);
 
     /* Global, not per pad: read outside the state lock so the notify module's
@@ -693,8 +709,10 @@ static size_t build_state_json(char *out, size_t cap)
                    (int)pad_tel[pad].vpad_handle);
     }
 
-    len = jadd(out, cap, len, "],\"toasts_enabled\":%s}",
-               toasts ? "true" : "false");
+    len = jadd(out, cap, len,
+               "],\"toasts_enabled\":%s,\"slot_haptic\":%s}",
+               toasts ? "true" : "false",
+               slot_haptic ? "true" : "false");
 
     return len;
 }
@@ -838,6 +856,256 @@ static void handle_export(int fd, const char *query)
     DSPLUS_LOG("webui export slot=%d bytes=%u", slot, (unsigned)len);
 
     respond(fd, 200, "OK", "text/plain; charset=utf-8", g_json, len);
+}
+
+/* ---- v1.6 settings persistence (slot_haptic in settings.cfg) ------------ */
+
+#define HAPTIC_SETTINGS_KEY "slot_haptic"
+
+static bool haptic_settings_load(void)
+{
+    char buf[512];
+    int fd = open(DSPLUS_SETTINGS_PATH, O_RDONLY);
+    if (fd < 0)
+        return true;
+
+    ssize_t n = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    if (n <= 0)
+        return true;
+    buf[n] = '\0';
+
+    const size_t klen = sizeof(HAPTIC_SETTINGS_KEY) - 1;
+    char *p = buf;
+    while (*p) {
+        char *eol = p;
+        while (*eol && *eol != '\r' && *eol != '\n')
+            eol++;
+        size_t len = (size_t)(eol - p);
+
+        if (len > klen && strncasecmp(p, HAPTIC_SETTINGS_KEY, klen) == 0 &&
+            p[klen] == '=') {
+            const char *v = p + klen + 1;
+            size_t vlen = len - klen - 1;
+            while (vlen > 0 && (*v == ' ' || *v == '\t')) { v++; vlen--; }
+            while (vlen > 0 && (v[vlen - 1] == ' ' || v[vlen - 1] == '\t')) vlen--;
+            if (vlen == 1 && v[0] == '0')
+                return false;
+            if (vlen == 5 && strncasecmp(v, "false", 5) == 0)
+                return false;
+            if (vlen == 3 && strncasecmp(v, "off", 3) == 0)
+                return false;
+            return true;
+        }
+
+        if (*eol == '\0')
+            break;
+        p = (*eol == '\r' && eol[1] == '\n') ? eol + 2 : eol + 1;
+    }
+
+    return true;
+}
+
+static void haptic_settings_save(bool on)
+{
+    char in[1024];
+    char out[1024];
+    char line[32];
+    size_t olen = 0;
+    const size_t klen = sizeof(HAPTIC_SETTINGS_KEY) - 1;
+    ssize_t n = -1;
+
+    int fd = open(DSPLUS_SETTINGS_PATH, O_RDONLY);
+    if (fd >= 0) {
+        n = read(fd, in, sizeof(in) - 1);
+        close(fd);
+    }
+
+    if (n > 0) {
+        in[n] = '\0';
+        char *p = in;
+        while (*p) {
+            char *eol = p;
+            while (*eol && *eol != '\r' && *eol != '\n')
+                eol++;
+            size_t len = (size_t)(eol - p);
+
+            if (len > 0 &&
+                !(len > klen &&
+                  strncasecmp(p, HAPTIC_SETTINGS_KEY, klen) == 0 &&
+                  p[klen] == '=')) {
+                if (olen + len + 1 < sizeof(out)) {
+                    memcpy(out + olen, p, len);
+                    olen += len;
+                    out[olen++] = '\n';
+                }
+            }
+
+            if (*eol == '\0')
+                break;
+            p = (*eol == '\r' && eol[1] == '\n') ? eol + 2 : eol + 1;
+        }
+    }
+
+    int ll = snprintf(line, sizeof(line), HAPTIC_SETTINGS_KEY "=%d\n", on ? 1 : 0);
+    if (ll > 0 && olen + (size_t)ll < sizeof(out)) {
+        memcpy(out + olen, line, (size_t)ll);
+        olen += (size_t)ll;
+    }
+
+    fd = open(DSPLUS_SETTINGS_PATH, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+    if (fd < 0)
+        return;
+
+    ssize_t ignored = write(fd, out, olen);
+    (void)ignored;
+    close(fd);
+}
+
+/* ---- v1.6 All-4-Slots bundle export/import ------------------------------ */
+
+static void handle_bundle_get(int fd)
+{
+    dsplus_profile_t prof[DSPLUS_PROFILE_SLOTS];
+    size_t len = 0;
+
+    pthread_mutex_lock(&g_state.lock);
+    memcpy(prof, g_state.profiles, sizeof(prof));
+    pthread_mutex_unlock(&g_state.lock);
+
+    len = jadd(g_json, sizeof(g_json), len,
+               "# DualSensePlus+ 4-slot bundle\n");
+    for (int s = 0; s < DSPLUS_PROFILE_SLOTS; s++) {
+        len = jadd(g_json, sizeof(g_json), len, "\n[slot %d]\n", s);
+        if (len < sizeof(g_json) - 1) {
+            size_t n = dsplus_profile_format(s, &prof[s], g_json + len,
+                                             sizeof(g_json) - len);
+            len += n;
+        }
+    }
+
+    DSPLUS_LOG("webui bundle export bytes=%u", (unsigned)len);
+
+    respond_extra(fd, 200, "OK", "text/plain; charset=utf-8",
+                  "Cache-Control: no-store\r\n"
+                  "Content-Disposition: attachment; "
+                  "filename=\"dualsenseplus-all-slots.cfg\"\r\n",
+                  g_json, len);
+}
+
+static int parse_bundle_header(const char *line, size_t len)
+{
+    while (len > 0 && (*line == ' ' || *line == '\t')) { line++; len--; }
+    while (len > 0 && (line[len - 1] == ' ' || line[len - 1] == '\t' ||
+                       line[len - 1] == '\r'))
+        len--;
+    if (len < 8 || line[0] != '[' || line[len - 1] != ']')
+        return -1;
+    line++;
+    len -= 2;
+    while (len > 0 && (*line == ' ' || *line == '\t')) { line++; len--; }
+    if (len < 5 || strncasecmp(line, "slot", 4) != 0)
+        return -1;
+    line += 4;
+    len -= 4;
+    while (len > 0 && (*line == ' ' || *line == '\t')) { line++; len--; }
+    if (len != 1 || line[0] < '0' || line[0] > '3')
+        return -1;
+    return line[0] - '0';
+}
+
+static void handle_bundle_post(int fd, int blen, const dsplus_req_ctx_t *ctx)
+{
+    const char *p = g_body;
+    const char *end = g_body + blen;
+    const char *sec_start = NULL;
+    int cur_slot = -1;
+    int count = 0;
+
+    while (p <= end) {
+        const char *eol = p;
+        while (eol < end && *eol != '\n')
+            eol++;
+
+        int next_slot = (p < end) ? parse_bundle_header(p, (size_t)(eol - p)) : -2;
+
+        if (next_slot >= 0 || p >= end) {
+            if (cur_slot >= 0 && cur_slot < DSPLUS_PROFILE_SLOTS &&
+                sec_start && p > sec_start) {
+                dsplus_profile_t prof;
+
+                pthread_mutex_lock(&g_state.lock);
+                prof = g_state.profiles[cur_slot];
+                pthread_mutex_unlock(&g_state.lock);
+
+                if (dsplus_profile_apply_text(&prof, sec_start,
+                                              (size_t)(p - sec_start)) == 0) {
+                    if (dsplus_profile_save(cur_slot, &prof) == 0) {
+                        pthread_mutex_lock(&g_state.lock);
+                        g_state.profiles[cur_slot] = prof;
+                        for (int pad = 0; pad < DSPLUS_MAX_PADS; pad++) {
+                            if (g_state.pad_slots[pad] == cur_slot)
+                                g_state.pending_apply_mask |= (1u << pad);
+                        }
+                        pthread_mutex_unlock(&g_state.lock);
+                        count++;
+                    }
+                }
+            }
+
+            if (p >= end)
+                break;
+
+            cur_slot = next_slot;
+            sec_start = (eol < end) ? (eol + 1) : end;
+        }
+
+        if (eol >= end)
+            p = end;
+        else
+            p = eol + 1;
+    }
+
+    if (count == 0) {
+        log_400(ctx, "no valid [slot 0..3] sections");
+        respond_text(fd, 400, "Bad Request",
+                     "no valid [slot 0..3] sections found\n");
+        return;
+    }
+
+    dsplus_webui_bump_rev();
+    DSPLUS_LOG("webui bundle import slots=%d", count);
+
+    snprintf(g_json, sizeof(g_json), "{\"ok\":true,\"count\":%d}", count);
+    respond_json(fd, 200, "OK", g_json);
+}
+
+static void handle_haptic(int fd, int blen, const dsplus_req_ctx_t *ctx)
+{
+    char text[16];
+    bool on;
+
+    if (body_value(g_body, blen, "enabled", text, sizeof(text)) == 0) {
+        if (strcmp(text, "0") != 0 && strcmp(text, "1") != 0) {
+            log_400(ctx, "enabled must be 0 or 1");
+            respond_text(fd, 400, "Bad Request", "enabled must be 0 or 1\n");
+            return;
+        }
+        on = (text[0] == '1');
+        pthread_mutex_lock(&g_state.lock);
+        g_state.slot_haptic = on;
+        g_state.rev++;
+        pthread_mutex_unlock(&g_state.lock);
+        haptic_settings_save(on);
+    } else {
+        pthread_mutex_lock(&g_state.lock);
+        on = g_state.slot_haptic;
+        pthread_mutex_unlock(&g_state.lock);
+    }
+
+    snprintf(g_json, sizeof(g_json), "{\"ok\":true,\"enabled\":%s}",
+             on ? "true" : "false");
+    respond_json(fd, 200, "OK", g_json);
 }
 
 static void handle_select(int fd, int blen, const char *query,
@@ -1680,6 +1948,26 @@ static void handle_client(int fd)
         return;
     }
 
+    if (is_get && strcmp(target, "/apple-touch-icon.png") == 0) {
+        respond_extra(fd, 200, "OK", "image/png",
+                      "Cache-Control: public, max-age=86400\r\n",
+                      DSPLUS_APPLE_ICON_PNG, DSPLUS_APPLE_ICON_PNG_LEN);
+        return;
+    }
+
+    if (is_get && strcmp(target, "/manifest.json") == 0) {
+        static const char k_manifest[] =
+            "{\"name\":\"DualSensePlus+\",\"short_name\":\"DSPlus+\","
+            "\"start_url\":\"/\",\"display\":\"standalone\","
+            "\"background_color\":\"#0b0d10\",\"theme_color\":\"#0b0d10\","
+            "\"icons\":[{\"src\":\"/apple-touch-icon.png\","
+            "\"sizes\":\"180x180\",\"type\":\"image/png\"}]}";
+        respond_extra(fd, 200, "OK", "application/manifest+json",
+                      "Cache-Control: public, max-age=86400\r\n",
+                      k_manifest, sizeof(k_manifest) - 1);
+        return;
+    }
+
     if (is_get && strcmp(target, "/api/state") == 0) {
         handle_state(fd);
         return;
@@ -1692,6 +1980,21 @@ static void handle_client(int fd)
 
     if (is_get && strcmp(target, "/api/export") == 0) {
         handle_export(fd, qs);
+        return;
+    }
+
+    if (is_get && strcmp(target, "/api/bundle") == 0) {
+        handle_bundle_get(fd);
+        return;
+    }
+
+    if (is_post && strcmp(target, "/api/bundle") == 0) {
+        handle_bundle_post(fd, have, &ctx);
+        return;
+    }
+
+    if (is_post && strcmp(target, "/api/haptic") == 0) {
+        handle_haptic(fd, have, &ctx);
         return;
     }
 
@@ -1913,6 +2216,7 @@ int dsplus_webui_start(void)
     g_state.pending_rebind_mask = 0;
     g_state.view_pad = 0;
     g_state.rev = 0;
+    g_state.slot_haptic = haptic_settings_load();
 
     for (int pad = 0; pad < DSPLUS_MAX_PADS; pad++) {
         g_state.circ_on[pad] = false;
@@ -2179,6 +2483,20 @@ bool dsplus_webui_take_preview(int pad, dsplus_preview_t *out)
     pthread_mutex_unlock(&g_state.lock);
 
     return pending;
+}
+
+bool dsplus_webui_slot_haptic_enabled(void)
+{
+    bool on;
+
+    if (!g_started)
+        return true;
+
+    pthread_mutex_lock(&g_state.lock);
+    on = g_state.slot_haptic;
+    pthread_mutex_unlock(&g_state.lock);
+
+    return on;
 }
 
 

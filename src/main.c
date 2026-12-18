@@ -567,6 +567,19 @@ static void notify_profile(const dsplus_pad_ctx_t *p, int pad)
                        p->transform.slot, p->transform.profile.name);
 }
 
+/* v1.6: subtle 90 ms haptic confirmation pulse when the active slot changes.
+ * Reuses the existing rumble_until_ms auto-stop path in service_live_output(). */
+static void pulse_slot_switch(dsplus_pad_ctx_t *p)
+{
+    if (!p || !p->connected || !p->usb.open || p->usb.out_fd < 0)
+        return;
+    if (!dsplus_webui_slot_haptic_enabled())
+        return;
+
+    dsplus_hid_send_rumble(&p->usb, &p->transform.profile, 70, 140);
+    p->rumble_until_ms = mono_ms() + 90u;
+}
+
 /* ---- Controller output (LEDs + adaptive triggers) ------------------------
  *
  * The player indicator is a five-LED ring and firmware lights 1-4 in the
@@ -1017,6 +1030,7 @@ static int pad_read_once(dsplus_pad_ctx_t *p, int pad)
          * immediately instead of on the next frame, and say so on the TV. */
         sync_controller_output(&p->usb, &p->transform);
         notify_profile(p, pad);
+        pulse_slot_switch(p);
     }
 
     submit_frame(p, &frame);
@@ -1213,7 +1227,7 @@ int main(void)
          * only once the server thread owns the port, so the address it prints
          * is already answering. */
         dsplus_notify_send(DSPLUS_NOTIFY_KEY_NONE,
-                           "%s v1.5 Ready\nWeb UI: port %d", DSPLUS_NAME,
+                           "%s v1.6 Ready\nWeb UI: port %d", DSPLUS_NAME,
                            (int)DSPLUS_WEBUI_PORT);
     } else {
         DSPLUS_LOG("webui: not started, tuning stays file-only");
@@ -1270,8 +1284,10 @@ int main(void)
              * L3 + R3 and the Edge shortcut), so it toasts the same way. An
              * edited profile on the current slot is not a switch and stays
              * silent. */
-            if (p->transform.slot != prev_slot)
+            if (p->transform.slot != prev_slot) {
                 notify_profile(p, i);
+                pulse_slot_switch(p);
+            }
         }
 
         /* One queued hardware calibration step (Phase 3B), run on the pad it
