@@ -279,6 +279,8 @@ static void stick_defaults(dsplus_stick_cfg_t *s, int deadzone,
     s->auto_drift = auto_drift;
     s->curve = curve;
     s->curve_adj = 0;
+    s->anti_dz = 0;
+    s->invert_y = false;
 }
 
 static void trigger_defaults(dsplus_trigger_cfg_t *t, int deadzone, int hair)
@@ -413,6 +415,8 @@ static void save_stick(char *buf, size_t cap, size_t *len, const char *prefix,
     buf_add(buf, cap, len, "%s_curve=%s\n", prefix,
             dsplus_curve_name(s->curve));
     buf_add(buf, cap, len, "%s_curve_adj=%d\n", prefix, s->curve_adj);
+    buf_add(buf, cap, len, "%s_anti_dz=%d\n", prefix, s->anti_dz);
+    buf_add(buf, cap, len, "%s_invert_y=%d\n", prefix, s->invert_y ? 1 : 0);
 }
 
 size_t dsplus_profile_format(int slot, const dsplus_profile_t *p, char *buf,
@@ -541,6 +545,10 @@ static void apply_stick(dsplus_stick_cfg_t *s, const char *key,
             s->curve = c;
     } else if (ieq(key, "curve_adj"))
         s->curve_adj = clamp_int(parse_int(val, s->curve_adj), -5, 5);
+    else if (ieq(key, "anti_dz"))
+        s->anti_dz = clamp_int(parse_int(val, s->anti_dz), 0, 30);
+    else if (ieq(key, "invert_y"))
+        s->invert_y = parse_bool(val, s->invert_y);
 }
 
 /* Applies one remap line to the primary or the chord table. Both use the same

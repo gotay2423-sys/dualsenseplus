@@ -126,6 +126,15 @@ int dsplus_hid_set_output(dsplus_ugen_t *dev, uint8_t r, uint8_t g, uint8_t b,
 int dsplus_hid_set_leds(dsplus_ugen_t *dev, uint8_t r, uint8_t g, uint8_t b,
                         uint8_t player_mask);
 
+/* v1.4 rumble pulse through the same 48-byte Output Report 0x02. The lightbar
+ * colour and the adaptive trigger blocks keep coming from the profile; the
+ * player indicator valid bit is deliberately left clear so the firmware keeps
+ * the ring the last full output selected. Motors are the DS5 layout: byte 3 is
+ * the right (weak) motor, byte 4 the left (strong) one. Passing 0/0 stops the
+ * motors without disturbing anything else. */
+int dsplus_hid_send_rumble(dsplus_ugen_t *dev, const dsplus_profile_t *prof,
+                           uint8_t left_motor, uint8_t right_motor);
+
 /* ---- Phase 3B: hardware stick calibration (report 0x82 / 0x83) -----------
  *
  * Same transaction shape the DualSense diagnostic tooling uses: one 64-byte

@@ -125,6 +125,7 @@ typedef struct {
     char     cal_msg[96];
 
     uint64_t frames;
+    uint16_t poll_hz;
 } dsplus_telemetry_t;
 
 /* Create the shared state, load all four slots and start the server thread.
@@ -179,5 +180,30 @@ void dsplus_webui_cal_done(int pad, bool ok, const char *stage, const char *msg,
  * owns the /dev/hid devices, so the HTTP thread only ever sets the bits and
  * this call is the hand-off. */
 uint32_t dsplus_webui_take_rebind_mask(void);
+
+/* ---- v1.4 live output queue ---------------------------------------------
+ *
+ * POST /api/rumble and POST /api/preview only ever fill these in; the input
+ * loop pops them between two transform passes and does the USB write, exactly
+ * like the calibration hand-off. Neither endpoint touches a profile file: a
+ * preview is a look on the controller, not a save.
+ */
+
+/* One in-RAM preview of the lightbar and both adaptive triggers. Filled by
+ * POST /api/preview from the values the page is showing right now. */
+typedef struct {
+    uint8_t              r, g, b;
+    dsplus_trigger_cfg_t l2;
+    dsplus_trigger_cfg_t r2;
+} dsplus_preview_t;
+
+/* Pop a queued rumble pulse for `pad` (0..DSPLUS_MAX_PADS-1): motor levels and
+ * the pulse length the input loop must stop it after. Returns true when one was
+ * pending; the pulse is cleared by this call. */
+bool dsplus_webui_take_rumble(int pad, uint8_t *left, uint8_t *right,
+                              uint16_t *ms);
+
+/* Pop a queued output preview for `pad`. Returns true when one was pending. */
+bool dsplus_webui_take_preview(int pad, dsplus_preview_t *out);
 
 #endif /* DSPLUS_WEBUI_H */

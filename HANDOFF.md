@@ -12,7 +12,9 @@ through **two persistent `/dev/hid` virtual pads**.
 
 Phase 0 is hardware-confirmed. Everything after it (1000 Hz poll, LEDs, NVS status, adaptive
 triggers, battery/mute, curve preview, chords/turbo/toggle, export/import, two players, v1.1a
-TV toasts, v1.2 touchpad + IMU passthrough, v1.3 hardware-rate circularity + `/api/live`) is
+TV toasts, v1.2 touchpad + IMU passthrough, v1.3 hardware-rate circularity + `/api/live`,
+v1.4 button matrix + rumble/preview/anti-deadzone/invert-Y + calibration baseline,
+v1.5 authentic two-tone PS5 DualSense SVG + clickable button inspector + live USB Hz/latency pill + live input tape + one-click starter presets + mobile view switcher) is
 code-complete and builds clean but has **not** run on hardware yet.
 
 ## Hard rules (do not vary)
@@ -50,8 +52,8 @@ code-complete and builds clean but has **not** run on hardware yet.
 3. Never pass `crt1.o` (→ `duplicate symbol: __crt_syscall`).
 
 ```
-make            # -> out/dualsenseplus.elf            (420,744 B, zero warnings)
-make strip      # -> out/dualsenseplus.stripped.elf   (247,120 B)
+make            # -> out/dualsenseplus.elf            (509,184 B, zero warnings)
+make strip      # -> out/dualsenseplus.stripped.elf   (312,656 B)
 make clean
 python3 send_payload.py out/dualsenseplus.elf --follow
 ```
@@ -78,7 +80,7 @@ Link line, for reference:
 | `src/vpad.c` | per-instance `/dev/hid` add/insert/del: every field lives in the caller's `dsplus_vpad_t`, so two pads never share a handle; `dsplus_vpad_resolve_user()` binds each pad through SceUserService (v1.1c) |
 | `src/webui.c` | one pthread HTTP/1.1 server on `0.0.0.0:8899` (v1.3 sets `TCP_NODELAY` per socket), per-pad telemetry snapshot, `/api/state`, `/api/live`, `/api/pad`, `/api/rebind`, `/api/select`, `/api/save`, `/api/reset`, `/api/export`, `/api/calibrate`, `/api/circ`, `/api/toasts`, `/api/shutdown` |
 | `include/webui.h` | telemetry struct, `publish_pad`/`sync_pad`/`take_cal`/`cal_done`/`take_rebind_mask` API, calibration op enum |
-| `include/webui_html.h` | the whole UI (HTML/CSS/JS, 93.3 KB) compiled in as one string: P1/P2 switcher, the instrument-grade stick canvases with the hardware-rate circularity sweep and 4x zoom (v1.3), the Rebind Pad card and the v1.2 mini touchpad + motion readout |
+| `include/webui_html.h` | the whole UI (HTML/CSS/JS, 135.3 KB) compiled in as one string: P1/P2 switcher, stick scopes with hardware-rate circularity sweep and 4x zoom (v1.3), v1.5 two-tone PS5 DualSense SVG with live RGB lightbar/player LEDs, clickable Button Inspector, Live Input Tape, USB Hz / UI ms pill, Quick Presets, and mobile `Both\|Sticks\|Pad` switcher |
 | `include/vpad.h` | `dsplus_vpad_t` (fd, handle, active, add_calls, bound_user, report), the `0xA0` report struct with an `offsetof` assert per verified field, `dsplus_login_user_list_t`, `DSPLUS_VPAD_USER_P1/_P2`, `dsplus_vpad_resolve_user()` |
 | `include/dsplus_config.h` | identity, paths, timings, `DSPLUS_MAX_PADS 2`, `DSPLUS_SETTINGS_PATH`, `DSPLUS_LOG` macro |
 | `include/dsplus_notify.h` | toast queue/worker API, `DSPLUS_NOTIFY_KEY_NONE`, queue and timing constants |
@@ -243,9 +245,11 @@ from `samples/browser/Makefile`. All five symbols were confirmed exported with
    `GET /api/export?slot=`, `POST /api/pad` (`pad=0|1`), `POST /api/rebind` (`pad=0|1`
    optional), `POST /api/select` (`slot=`), `POST /api/save` (`slot=` plus the exact
    `key=value` lines), `POST /api/reset` (`slot=`), `POST /api/calibrate`, `POST /api/circ`
-   (`op=start|stop|clear|source`, plus `src=raw|out`), `POST /api/toasts` (`enabled=0|1`,
-   `test=1`) and `POST /api/shutdown`. Save/reset reuse `profile.c`'s parser through
-   `dsplus_profile_apply_text()`; there is no second config format and no JSON parser.
+   (`op=start|stop|clear|source`, plus `src=raw|out`), `POST /api/rumble` (`left`, `right`
+   0..255, `ms` 100..1500, optional `pad`), `POST /api/preview` (`r`/`g`/`b` plus `l2_*`/`r2_*`),
+   `POST /api/toasts` (`enabled=0|1`, `test=1`) and `POST /api/shutdown`. Save/reset reuse
+   `profile.c`'s parser through `dsplus_profile_apply_text()`; there is no second config
+   format and no JSON parser.
 4. **UI** — one compiled-in document, dark, mobile-first. A **P1/P2 switcher** above the
    profile tabs shows a dot plus model and slot per player (`Disconnected` when its slot has no
    controller); clicking it posts `/api/pad`, drops the unsaved form copy, bumps `pollGen` and
@@ -272,6 +276,40 @@ from `samples/browser/Makefile`. All five symbols were confirmed exported with
    save/reset work on stack copies. `publish_pad()` refuses to mirror a pad's profile or slot
    while that pad has a web-side change queued. v1.3 samples the sweep inside
    `publish_pad()`, under the same mutex that copies the frame.
+
+## v1.4 - diagnostics, rumble and preview
+
+1. **Live controller** — `/api/live` and `/api/state` carry `"btns":{"raw":<u32>,"out":<u32>}`
+   (`dsplus_telemetry_t.raw_buttons` / `out_buttons`, already filled by `telemetry_frame` and
+   `telemetry_idle`). The Left Live Monitor draws one inline SVG DualSense under the circularity
+   bar: D-Pad, face, L1/R1, L2/R2 gauges, touchpad + fingers, PS/Mute, stick wells, Edge paddles.
+   `.on` (mint) when the virtual pad received it, `.raw` (amber dashed) when the controller is
+   pressed but the profile masked it, so turbo/toggle/remap is visible live. Bits are the
+   virtual pad's own (`include/vpad.h`) — do not re-derive them. `applyLive()` must copy `btns`
+   into the cached state or the drawing freezes on the boot snapshot (that was the v1.4 bug).
+2. **Rumble** — `dsplus_hid_send_rumble(usb, profile, left, right)` in `src/ds5_hid.c` builds the
+   same 48-byte Output Report `0x02` as `dsplus_hid_set_output`, preserving lightbar RGB and both
+   trigger blocks, adding only `valid0 |= 0x01 | 0x02` and `buf[3]=right` / `buf[4]=left`; the
+   player-LED bit is deliberately left clear so a pulse cannot blank the ring. `POST /api/rumble`
+   only fills `pending_rumble[]` / `rumble_left[]` / `rumble_right[]` / `rumble_ms[]`;
+   `service_live_output()` in `src/main.c` runs once per main-loop pass, writes the report, sets
+   `p->rumble_until_ms`, and sends a zero-motor report at the deadline, on disconnect and on
+   shutdown. Never write `/dev/hid` from the web thread.
+3. **Preview** — `POST /api/preview` starts from the pad's running profile (`pad_slots[pad]`)
+   so omitted keys mean "unchanged", accepts trigger mode names or `0..3`, and queues
+   `dsplus_preview_t {r,g,b,l2,r2}`. The loop applies it through `dsplus_hid_set_output()` with
+   the profile's player mask. No `.cfg` write, no profile mutation.
+4. **Stick tuning** — `dsplus_stick_cfg_t` gained `anti_dz` (0..30 %) and `invert_y` (0/1),
+   persisted as `ls_anti_dz` / `ls_invert_y` (same for `rs_`) and clamped in `apply_stick()`.
+   `tune_stick()` applies the floor after deadzone+curve, `out = floor + out*(1-floor)` where
+   `floor = anti_dz% * DSPLUS_STICK_HALF / 100`, then `out_yv = 256 - out_yv` for invert, before
+   the final clamp. `drawCurve()` in the page mirrors both so the graph never lies.
+5. **Calibration-only JS** — Center & jitter keeps a one-second window per stick of samples with
+   `r < 0.25`, showing resting offset from `0.0000` and peak-to-peak drift (a held stick pauses
+   sampling). Save Baseline freezes the resting centre and the last circularity error into a
+   Before/Now table above the wizard. Both live only in the page; nothing new is stored in C.
+6. **Build** — `include/webui_html.h` is 109,501 B; the extracted script is 62,154 B and passes
+   `node --check`. Unstripped ELF 475,952 B, stripped 279,888 B.
 
 `0x82`, NVS unlock and calibration writes exist only in the Phase 3B block: `POST
 /api/calibrate` validates `op`, refuses a disconnected controller or any PID other than
@@ -433,3 +471,17 @@ after a Finish even when the store failed.
     watch it empty. Switch **Raw / Output** and confirm the sweep resets both sticks. Toggle
     **4x Zoom** and confirm only the points scale, the badge shows, and nothing paints outside
     the circle. Switching P1/P2 must keep each pad's own sweep.
+12. v1.4 live output: press **Test Left** / **Test Right** / **Both** in Calibration and confirm
+    the correct motor buzzes for about half a second, then silence, with the lightbar and trigger
+    effects unchanged. Pull the cable mid-pulse and confirm the motors stop. Press **Preview on
+    Controller** on the Triggers tab and confirm the lightbar colour and both effects change
+    without a save (the slot file must be unchanged).
+13. v1.4 diagnostics: hold a button the active profile masks (a turbo/toggle/chord source) and
+    confirm its shape on the controller diagram shows the amber dashed "raw" outline rather than
+    the mint "out" fill. Hands
+    off the sticks: **Center & jitter** should settle to a small offset and a p-p of a few counts.
+    Press **Save Baseline**, then sweep the rim with **Test Circularity** and confirm the Before
+    / Now table shows a better Now error.
+14. v1.4 stick tuning: set **Anti-deadzone floor** to 10% and confirm the curve graph lifts off
+    zero and the stick reports ~12 counts at rest; enable **Invert Y** and confirm up/back swaps,
+    then save, reload the page and confirm both values come back.

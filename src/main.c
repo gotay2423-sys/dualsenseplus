@@ -283,8 +283,16 @@ typedef struct {
     bool                 rate_logged;
     uint64_t             rate_start_ms;
     uint64_t             rate_start_frames;
+    uint64_t             hz_win_ms;
+    uint64_t             hz_win_frames;
+    uint16_t             poll_hz;
     uint64_t             frames;
     uint64_t             last_idle_ms;
+
+    /* v1.4: when the current rumble pulse must stop, 0 when none is running.
+     * The main loop clears it and writes a zero-motor report, so a pulse can
+     * never outlive the request that started it. */
+    uint64_t             rumble_until_ms;
 
     char                 fw_text[24];
 } dsplus_pad_ctx_t;
@@ -569,15 +577,19 @@ static void notify_profile(const dsplus_pad_ctx_t *p, int pad)
  * controller changes, plus once per connect.
  */
 
+/* One player indicator pattern per slot: firmware lights LEDs 1..4 in the
+ * standard ring order, so slot n shows player n+1. Shared with the v1.4
+ * preview path, which must not blank the ring while showing a lightbar and
+ * trigger look. */
+static const uint8_t k_player_masks[DSPLUS_PROFILE_SLOTS] = {
+    0x04,   /* slot 0, outer ring only: player 1 */
+    0x0A,   /* slot 1: player 2                 */
+    0x15,   /* slot 2: player 3                 */
+    0x1B    /* slot 3, all five: player 4       */
+};
+
 static void sync_controller_output(dsplus_ugen_t *usb, const dsplus_transform_t *t)
 {
-    static const uint8_t player_masks[DSPLUS_PROFILE_SLOTS] = {
-        0x04,   /* slot 0, outer ring only: player 1 */
-        0x0A,   /* slot 1: player 2                 */
-        0x15,   /* slot 2: player 3                 */
-        0x1B    /* slot 3, all five: player 4       */
-    };
-
     int slot;
 
     if (!usb || !t || !usb->open || usb->out_fd < 0)
@@ -588,8 +600,57 @@ static void sync_controller_output(dsplus_ugen_t *usb, const dsplus_transform_t 
         slot = 0;
 
     dsplus_hid_set_output(usb, t->profile.led_r, t->profile.led_g,
-                          t->profile.led_b, player_masks[slot],
+                          t->profile.led_b, k_player_masks[slot],
                           &t->profile.l2, &t->profile.r2);
+}
+
+/* ---- v1.4 live output service -------------------------------------------
+ *
+ * Runs once per main-loop pass, on this thread, between two frame writes. It
+ * drains the two queues POST /api/rumble and POST /api/preview fill and owns
+ * every rumble deadline, so a pulse always stops even if the browser that
+ * started it went away.
+ */
+
+static void service_live_output(dsplus_pad_ctx_t *pads)
+{
+    for (int i = 0; i < DSPLUS_MAX_PADS; i++) {
+        dsplus_pad_ctx_t *p = &pads[i];
+        uint8_t left = 0, right = 0;
+        uint16_t ms = 0;
+        dsplus_preview_t pv;
+        uint64_t now = mono_ms();
+
+        if (!p->connected)
+            continue;
+
+        if (dsplus_webui_take_preview(i, &pv)) {
+            int slot = p->transform.slot;
+
+            if (slot < 0 || slot >= DSPLUS_PROFILE_SLOTS)
+                slot = 0;
+
+            dsplus_hid_set_output(&p->usb, pv.r, pv.g, pv.b,
+                                  k_player_masks[slot], &pv.l2, &pv.r2);
+            DSPLUS_LOG("%s preview applied in RAM", p->tag);
+        }
+
+        if (dsplus_webui_take_rumble(i, &left, &right, &ms)) {
+            dsplus_hid_send_rumble(&p->usb, &p->transform.profile, left, right);
+            p->rumble_until_ms = now + (uint64_t)ms;
+            DSPLUS_LOG("%s rumble L=%u R=%u for %u ms", p->tag,
+                       (unsigned)left, (unsigned)right, (unsigned)ms);
+        }
+
+        /* Deadline reached (or a zero-length pulse): stop the motors once. The
+         * pad keeps its lightbar and trigger effects, because the stop report
+         * carries the profile's values along with valid rumble bytes. */
+        if (p->rumble_until_ms && now >= p->rumble_until_ms) {
+            p->rumble_until_ms = 0;
+            if (p->usb.open && p->usb.out_fd >= 0)
+                dsplus_hid_send_rumble(&p->usb, &p->transform.profile, 0, 0);
+        }
+    }
 }
 
 /* ---- Web UI telemetry ---------------------------------------------------
@@ -625,13 +686,15 @@ static void telemetry_idle(dsplus_telemetry_t *tel)
         tel->gyro[i] = 0.0f;
         tel->accel[i] = 0.0f;
     }
+    tel->poll_hz = 0;
 }
 
 static void telemetry_frame(dsplus_telemetry_t *tel,
                             const dsplus_transform_t *t,
                             const dsplus_input_t *in,
                             const dsplus_pad_frame_t *frame,
-                            uint64_t frames)
+                            uint64_t frames,
+                            uint16_t poll_hz)
 {
     tel->drift_ready = t->baseline_ready;
     tel->drift_lx = t->rest_lx;
@@ -677,6 +740,7 @@ static void telemetry_frame(dsplus_telemetry_t *tel,
     }
 
     tel->frames = frames;
+    tel->poll_hz = poll_hz;
 }
 
 /* ---- Phase 3B: guided hardware calibration ------------------------------
@@ -891,6 +955,12 @@ static int pad_read_once(dsplus_pad_ctx_t *p, int pad)
          * its controller assignment. */
         DSPLUS_LOG("%s usb read failed (errno=%d), closing ugen node",
                    p->tag, errno);
+
+        /* v1.4: park the motors before the node goes, so an in-flight test
+         * pulse cannot keep buzzing a controller that is already unplugging. */
+        p->rumble_until_ms = 0;
+        dsplus_hid_send_rumble(&p->usb, &p->transform.profile, 0, 0);
+
         dsplus_ugen_close(&p->usb);
         p->connected = false;
         p->piped = false;
@@ -898,6 +968,9 @@ static int pad_read_once(dsplus_pad_ctx_t *p, int pad)
         p->rate_logged = false;
         p->rate_start_ms = 0;
         p->rate_start_frames = 0;
+        p->hz_win_ms = 0;
+        p->hz_win_frames = 0;
+        p->poll_hz = 0;
         p->last_idle_ms = 0;
         submit_neutral(p);
         telemetry_idle(&p->tel);
@@ -949,7 +1022,20 @@ static int pad_read_once(dsplus_pad_ctx_t *p, int pad)
     submit_frame(p, &frame);
 
     p->frames++;
-    telemetry_frame(&p->tel, &p->transform, &input, &frame, p->frames);
+    if (p->hz_win_ms == 0) {
+        p->hz_win_ms = now;
+        p->hz_win_frames = p->frames;
+    } else if (now - p->hz_win_ms >= 500) {
+        uint64_t dt = now - p->hz_win_ms;
+        uint64_t df = p->frames - p->hz_win_frames;
+        uint64_t hz = (df * 1000u + dt / 2u) / dt;
+        if (hz > 65535u)
+            hz = 65535u;
+        p->poll_hz = (uint16_t)hz;
+        p->hz_win_ms = now;
+        p->hz_win_frames = p->frames;
+    }
+    telemetry_frame(&p->tel, &p->transform, &input, &frame, p->frames, p->poll_hz);
     dsplus_webui_publish_pad(pad, &p->transform, &p->tel);
 
     if (!p->piped) {
@@ -996,12 +1082,17 @@ static void try_connect_pad(dsplus_pad_ctx_t *pads, int pad)
 
     p->connected = true;
     p->piped = false;
+    p->rumble_until_ms = 0;
 
     /* Fresh session: no streak, and the rate window starts from this connect. */
     p->eagain_streak = 0;
     p->rate_logged = false;
     p->rate_start_ms = 0;
     p->rate_start_frames = 0;
+    p->hz_win_ms = 0;
+    p->hz_win_frames = 0;
+    p->poll_hz = 0;
+    p->tel.poll_hz = 0;
 
     /* Player 1 is already registered; player 2 claims its slot here, on the
      * first controller it ever sees, and keeps it across unplugs. */
@@ -1122,7 +1213,7 @@ int main(void)
          * only once the server thread owns the port, so the address it prints
          * is already answering. */
         dsplus_notify_send(DSPLUS_NOTIFY_KEY_NONE,
-                           "%s v1.3 Ready\nWeb UI: port %d", DSPLUS_NAME,
+                           "%s v1.5 Ready\nWeb UI: port %d", DSPLUS_NAME,
                            (int)DSPLUS_WEBUI_PORT);
     } else {
         DSPLUS_LOG("webui: not started, tuning stays file-only");
@@ -1191,6 +1282,10 @@ int main(void)
         /* A pad re-attach requested from the web UI (POST /api/rebind): the
          * kernel devices are only ever touched from here. */
         service_rebind(pads);
+
+        /* v1.4 rumble pulses and RAM-only output previews: same rule, the USB
+         * endpoint is only ever written from this thread. */
+        service_live_output(pads);
 
         /* Both pads keep reporting while their controller is away: a silent
          * slot is what makes the system think the pad went away. */
@@ -1261,6 +1356,14 @@ int main(void)
     DSPLUS_LOG("shutdown requested, frames forwarded: p1 %llu, p2 %llu",
                (unsigned long long)p1->frames,
                (unsigned long long)p2->frames);
+
+    /* v1.4: never leave a test pulse running past the payload. */
+    for (int i = 0; i < DSPLUS_MAX_PADS; i++) {
+        pads[i].rumble_until_ms = 0;
+        if (pads[i].connected)
+            dsplus_hid_send_rumble(&pads[i].usb, &pads[i].transform.profile,
+                                   0, 0);
+    }
 
     dsplus_notify_send(DSPLUS_NOTIFY_KEY_NONE, "%s Stopped", DSPLUS_NAME);
 

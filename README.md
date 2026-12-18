@@ -14,14 +14,15 @@ What it does, in one payload:
 2. reads identity, firmware and read-only NVS lock state once per connect;
 3. owns **two** controllers at once, re-scans for a missing one without
    disturbing the other, and never confuses the two nodes;
-4. transforms live input - per-stick deadzone / outer clamp / centre offset /
-   six response curves, per-trigger deadzone and hair trigger, an 18-source
-   button remap, hardware adaptive triggers, lightbar and player LEDs;
+4. transforms live input - per-stick deadzone / outer clamp / anti-deadzone
+   floor / centre offset / Y invert / six response curves, per-trigger deadzone
+   and hair trigger, an 18-source button remap, hardware adaptive triggers,
+   lightbar and player LEDs;
 5. hands the result back through its own persistent virtual pad, so the home
    screen and games see a normal DualSense - including across cable pulls;
 6. serves a self-contained mobile web UI on port **8899** with live telemetry,
-   every tuning value, profile export/import, the gated calibration wizard and
-   a clean remote stop;
+   every tuning value, profile export/import, the gated calibration wizard,
+   rumble test pulses and a RAM-only effect preview, and a clean remote stop;
 7. reports what happened on the TV itself - ready, connected, profile changed,
    calibration result, stopped - through non-blocking on-screen toasts that
    never touch the input loop.
@@ -113,7 +114,7 @@ make strip      # -> out/dualsenseplus.stripped.elf
 make clean
 ```
 
-Current sizes: **418,784 B** unstripped, **247,120 B** stripped.
+Current sizes: **509,184 B** unstripped, **312,656 B** stripped.
 
 ## Send, and hot redeploy
 
@@ -221,6 +222,9 @@ rate line is measured, not assumed.
 | Second controller connected | player 2's virtual pad is registered once, its banner logged, its own drift sampled; player 1 is untouched |
 | Stick inside its profile deadzone | reported dead centre, rescaled to full travel beyond it |
 | Circularity test on (v1.3) | the console stores each 5 degree sector's furthest radius on every parsed USB frame, so a fast pass cannot be missed between polls; the page only mirrors the 72 bins |
+| `POST /api/rumble` (v1.4) | one 48-byte report 0x02 with the requested motor levels; the input loop writes it and stops the motors itself at the deadline, on disconnect, or on shutdown |
+| `POST /api/preview` (v1.4) | lightbar and trigger blocks of a report 0x02 built from the form, applied in RAM; the slot file and the running profile are untouched |
+| Live UI telemetry & presets (v1.5) | two-tone PS5 DualSense SVG with live RGB lightbar & player LEDs, clickable Button Inspector (jumps straight to Buttons remap row), 6-chip Live Input Tape, real per-pad USB polling rate (`"hz"` in `/api/live` & `/api/state`) + client UI latency pill, 4 unsaved Quick Presets (`Stock`, `FPS Crisp`, `Anti-Drift`, `Hair-Trigger`), and mobile `Both \| Sticks \| Pad` switcher |
 | L3 + R3 held 1 s | that pad advances to the next profile slot and persists it (player 1 only writes `active_profile`); both clicks masked while held |
 | Edge Fn + a face button | jumps straight to slots 1-4; the face press is masked from the pad output |
 | Cable pulled | that pad stays registered and reports neutral frames every 50 ms; the other player keeps running |
@@ -264,6 +268,8 @@ are ignored:
 | `ls_auto_drift`, `rs_auto_drift` | 0/1, use the 500 ms resting baseline |
 | `ls_curve`, `rs_curve` | `LINEAR`, `QUICK`, `PRECISE`, `STEADY`, `DYNAMIC`, `DIGITAL` |
 | `ls_curve_adj`, `rs_curve_adj` | -5..+5, negative smooths, positive sharpens |
+| `ls_anti_dz`, `rs_anti_dz` | 0..30 percent, output floor added after the curve (v1.4) |
+| `ls_invert_y`, `rs_invert_y` | 0/1, flip the vertical axis (v1.4) |
 | `l2_deadzone`, `r2_deadzone` | 0..50 percent |
 | `l2_hair`, `r2_hair` | 5..100 percent, snaps the analog value to 255 |
 | `l2_trig_mode`, `r2_trig_mode` | `OFF`, `HAIR_WALL`, `CLICK_STOP`, `RIGID` |
@@ -323,9 +329,11 @@ ELF. Open it from a phone on the same network.
 | --- | --- | --- |
 | `GET /` | - | the UI itself |
 | `GET /api/state` | - | telemetry for the viewed pad + all four slots as one JSON document |
-| `GET /api/live` | - | compact fast document (~800 B, ~1.4 KB with a full sweep): `rev`, `pad`, `connected`, `frames`, `active`, `mute`, `battery`, `raw`, `out`, `drift`, `edge`, `touch`, `imu`, `circ` (v1.3) |
+| `GET /api/live` | - | compact fast document (~800 B, ~1.4 KB with a full sweep): `rev`, `pad`, `connected`, `frames`, `active`, `mute`, `battery`, `raw`, `out`, `btns`, `drift`, `edge`, `touch`, `imu`, `circ` |
 | `GET /api/export` | `?slot=0..3` optional | that slot as `.cfg` text (default: the viewed pad's slot) |
 | `POST /api/circ` | `op=start\|stop\|clear\|source` (+ `src=raw\|out`) | start/stop/clear the hardware-rate circularity sweep, or switch it between raw and transformed input (v1.3) |
+| `POST /api/rumble` | `left=0..255`, `right=0..255`, `ms=100..1500`, `pad=0\|1` optional | run one rumble pulse on the viewed pad; it stops by itself (v1.4) |
+| `POST /api/preview` | `r`/`g`/`b` and `l2_*`/`r2_*` (`mode`, `start`, `strength`), `pad` optional | push a lightbar colour and both trigger effects to the pad in RAM; nothing is saved (v1.4) |
 | `POST /api/pad` | `pad=0\|1` | switch which player the page views |
 | `POST /api/rebind` | `pad=0\|1` optional | re-attach that pad (default: the viewed one) to the current SceUserService user |
 | `POST /api/select` | `slot=0..3` | switch the viewed pad's slot (player 1 also persists it) |
@@ -347,6 +355,11 @@ document does not carry changes (viewed pad, slot, profile save/reset, connect o
 disconnect, NVS/calibration, toasts, rebind), and `"circ"` - the 72-sector sweep.
 `GET /api/live` carries the same telemetry without the profiles array, so the
 page can poll it at USB rate; an untouched sweep is sent as `"ls":[],"rs":[]`.
+Both documents also carry `"btns":{"raw":<u32>,"out":<u32>}` (v1.4): the
+controller's own button word and the word the virtual pad received, so the page
+can show exactly which presses the active profile masked. Each stick object
+carries `"adz"` (anti-deadzone floor, 0..30 %) and `"inv"` (Y invert) alongside
+the older keys.
 
 The page fetches `GET /api/state` once on boot, then polls `GET /api/live` every
 30 ms - one request in flight at a time, the next scheduled only from the reply,
@@ -374,6 +387,21 @@ the two passthrough checkboxes, Export and Import, the calibration wizard, a
 **TV Toasts: ON/OFF** switch with **Test Toast**, a **Rebind Pad** card that
 shows `Bound User: 0x...` / `handle N` for the viewed player, and a Stop button.
 
+v1.4 adds four things to that page. A **live controller diagram** below the
+circularity bar draws the whole DualSense - D-Pad, face buttons, L1/R1, the
+L2/R2 analog gauges, the touchpad with both fingers, PS/Mute, the stick wells
+and the Edge paddles. Each shape has one state: mint when the virtual pad
+received the press, amber dashed when the controller is pressed but the profile
+masked it, so a remap or turbo rule is visible as it happens. The Calibration tab gains a **Center & jitter** readout -
+resting offset from `0.0000` and peak-to-peak wobble over a one-second window
+that ignores anything past 25% deflection - a **Save Baseline** card that freezes
+the resting centre and the last circularity error for a before/after table, and a
+**Rumble test** card with Test Left / Test Right / Both. Each stick group gains
+an **anti-deadzone floor** slider (0..30 %, mirrored in the curve graph) and an
+**invert Y** checkbox; the Triggers and Profile tabs each get **Preview on
+Controller**, which sends the lightbar colour and both trigger effects the form
+is showing without writing the slot.
+
 The server is a single thread with 2 s socket timeouts and a short mutex around
 a small snapshot, so no browser can slow the USB read -> transform -> `/dev/hid`
 loop. If port 8899 cannot be bound the failure is logged once and the payload
@@ -387,7 +415,7 @@ a calibration finished, the payload stopped.
 
 | When | Toast |
 | --- | --- |
-| start-up, once the web UI is up | `DualSensePlus+ v1.3 Ready` / `Web UI: port 8899` |
+| start-up, once the web UI is up | `DualSensePlus+ v1.4 Ready` / `Web UI: port 8899` |
 | L3+R3, Edge Fn+face, `POST /api/select` | `DualSensePlus+ [P1]: Slot 1 - FPS Crisp` |
 | controller attached / cable out | `DualSensePlus+ [P1]: DualSense Edge connected` / `... disconnected` |
 | Phase 3B store, lock, or any failure | `DualSensePlus+ [P1]: cal ok - centre stored, NVS LOCKED` |
@@ -506,6 +534,18 @@ send_payload.py           TCP sender, hot-redeploy via /api/shutdown, --follow
   request buffer; `TCP_NODELAY` is set on every accepted socket so the 30 ms loop
   is not held back by Nagle. The embedded page script (50.0 KB) passes
   `node --check` after C-unescaping the string literal.
+- v1.4: rumble and preview never write to `/dev/hid` from the web thread. Each
+  handler fills a per-pad queue slot under the state mutex and the input loop
+  drains it between two frames, so a request can never interleave with a USB
+  report; `rumble_until_ms` is owned by that loop, which is what makes a pulse
+  stop even when the browser that asked for it is gone. The rumble report is the
+  same 48-byte Output Report 0x02 the profile path uses, with only `valid0`
+  bits `0x01|0x02` and `buf[3]`/`buf[4]` added, and the player-LED bit left
+  clear so a test pulse cannot blank the ring. Anti-deadzone is a floor remap
+  applied after the deadzone and the curve, `out = floor + out * (1 - floor)`,
+  with `floor` capped at 30% of half travel; the page's curve graph mirrors the
+  same formula. The embedded page script is now 60.7 KB and still passes
+  `node --check`.
 
 **Needs a live PS5 to confirm**
 

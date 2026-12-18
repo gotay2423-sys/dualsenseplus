@@ -48,6 +48,13 @@
 #define DSPLUS_OUT_LIGHTBAR_GREEN   46
 #define DSPLUS_OUT_LIGHTBAR_BLUE    47
 
+/* v1.4 rumble: bytes 3 (right, weak) and 4 (left, strong) with their own
+ * valid0 enable bits, exactly like the DS5 reference layout. */
+#define DSPLUS_OUT_RUMBLE_R_ENABLE  0x01
+#define DSPLUS_OUT_RUMBLE_L_ENABLE  0x02
+#define DSPLUS_OUT_RUMBLE_R         3
+#define DSPLUS_OUT_RUMBLE_L         4
+
 /* Adaptive trigger blocks inside the same report: 11 bytes each, right trigger
  * first. The valid0 bits in byte 1 tell the firmware to apply them. */
 #define DSPLUS_OUT_R_TRIG_ENABLE    0x04
@@ -553,6 +560,60 @@ int dsplus_hid_set_leds(dsplus_ugen_t *dev, uint8_t r, uint8_t g, uint8_t b,
                         uint8_t player_mask)
 {
     return dsplus_hid_set_output(dev, r, g, b, player_mask, NULL, NULL);
+}
+
+/* ---- v1.4 rumble ---------------------------------------------------------
+ *
+ * Same report, same endpoint: the lightbar colour and the adaptive trigger
+ * effects ride along so a pulse can never blank the slot's look. Bytes 3 and 4
+ * are the right and left motors; valid0 bits 0x01/0x02 ask the firmware to
+ * apply them. The player-LED valid bit stays clear on purpose: the ring belongs
+ * to the slot, not to this pulse, so the controller keeps showing it.
+ */
+int dsplus_hid_send_rumble(dsplus_ugen_t *dev, const dsplus_profile_t *prof,
+                           uint8_t left_motor, uint8_t right_motor)
+{
+    uint8_t rpt[DSPLUS_OUT_REPORT_LEN];
+    int rc;
+    int xerr;
+
+    if (!dev)
+        return -1;
+
+    memset(rpt, 0, sizeof(rpt));
+
+    rpt[0]                       = DSPLUS_OUT_REPORT_ID;
+    rpt[DSPLUS_OUT_VALID0]       = DSPLUS_OUT_RUMBLE_R_ENABLE |
+                                   DSPLUS_OUT_RUMBLE_L_ENABLE;
+    rpt[DSPLUS_OUT_VALID1]       = DSPLUS_OUT_LIGHTBAR_ENABLE;
+    rpt[DSPLUS_OUT_VALID2]       = DSPLUS_OUT_LIGHTBAR_SETUP_ENABLE;
+    rpt[DSPLUS_OUT_LIGHTBAR_SETUP] = DSPLUS_OUT_LIGHTBAR_ON;
+    rpt[DSPLUS_OUT_RUMBLE_R]     = right_motor;
+    rpt[DSPLUS_OUT_RUMBLE_L]     = left_motor;
+
+    if (prof) {
+        rpt[DSPLUS_OUT_LIGHTBAR_RED]   = prof->led_r;
+        rpt[DSPLUS_OUT_LIGHTBAR_GREEN] = prof->led_g;
+        rpt[DSPLUS_OUT_LIGHTBAR_BLUE]  = prof->led_b;
+    }
+
+    if (prof) {
+        rpt[DSPLUS_OUT_VALID0] |= DSPLUS_OUT_R_TRIG_ENABLE;
+        encode_trigger_block(&rpt[DSPLUS_OUT_R_TRIG_OFF], prof->r2.mode,
+                             prof->r2.start_zone, prof->r2.strength);
+        rpt[DSPLUS_OUT_VALID0] |= DSPLUS_OUT_L_TRIG_ENABLE;
+        encode_trigger_block(&rpt[DSPLUS_OUT_L_TRIG_OFF], prof->l2.mode,
+                             prof->l2.start_zone, prof->l2.strength);
+    }
+
+    errno = 0;
+    rc = dsplus_ugen_write(dev, rpt, sizeof(rpt));
+    xerr = errno;
+
+    DSPLUS_LOG("output 0x02 rumble: rc=%d errno=%d L=%u R=%u",
+               rc, xerr, (unsigned)left_motor, (unsigned)right_motor);
+
+    return rc < 0 ? -1 : 0;
 }
 
 /* ---- Phase 3B: hardware stick calibration -------------------------------

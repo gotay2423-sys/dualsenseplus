@@ -85,6 +85,13 @@ typedef struct {
     bool           auto_drift;     /* use the captured resting baseline   */
     dsplus_curve_t curve;
     int            curve_adj;      /* -5..+5, + snappier, - smoother      */
+
+    /* v1.4 feel controls: anti-deadzone keeps a floor under the output
+     * magnitude so a light touch still registers, and invert_y flips the
+     * vertical axis for players used to an inverted stick. Both are pure
+     * software and revert with the slot. */
+    int            anti_dz;        /* 0..30 % of full travel              */
+    bool           invert_y;       /* 0 = Sony default, 1 = flipped       */
 } dsplus_stick_cfg_t;
 
 /* Per-trigger tuning: the software envelope (deadzone + hair trigger) and the

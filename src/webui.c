@@ -86,6 +86,16 @@ typedef struct {
      * Set here, cleared by dsplus_webui_take_rebind_mask(). */
     uint32_t           pending_rebind_mask;
 
+    /* v1.4: one rumble pulse and one output preview per pad, filled by the
+     * HTTP side and consumed by the input loop. Nothing here is persisted. */
+    bool               pending_rumble[DSPLUS_MAX_PADS];
+    uint8_t            rumble_left[DSPLUS_MAX_PADS];
+    uint8_t            rumble_right[DSPLUS_MAX_PADS];
+    uint16_t           rumble_ms[DSPLUS_MAX_PADS];
+
+    bool               pending_preview[DSPLUS_MAX_PADS];
+    dsplus_preview_t   preview[DSPLUS_MAX_PADS];
+
     /* v1.3 hardware-rate circularity, one measurement per pad so switching
      * P1/P2 keeps each sweep intact. The input loop updates the bins from
      * dsplus_webui_publish_pad(); the HTTP side only configures and clears. */
@@ -464,10 +474,12 @@ static size_t json_stick(char *out, size_t cap, size_t len, const char *key,
 {
     return jadd(out, cap, len,
                 "\"%s\":{\"dz\":%d,\"outer\":%d,\"cx\":%d,\"cy\":%d,"
-                "\"auto\":%s,\"curve\":\"%s\",\"adj\":%d},",
+                "\"auto\":%s,\"curve\":\"%s\",\"adj\":%d,"
+                "\"adz\":%d,\"inv\":%s},",
                 key, s->deadzone_pct, s->outer_pct, s->center_x, s->center_y,
                 s->auto_drift ? "true" : "false",
-                dsplus_curve_name(s->curve), s->curve_adj);
+                dsplus_curve_name(s->curve), s->curve_adj,
+                s->anti_dz, s->invert_y ? "true" : "false");
 }
 
 static size_t json_profile(char *out, size_t cap, size_t len, int slot,
@@ -564,12 +576,12 @@ static size_t build_state_json(char *out, size_t cap)
     len = jadd(out, cap, len,
                "{\"rev\":%u,\"connected\":%s,\"vid\":%u,\"pid\":%u,"
                "\"model\":\"%s\",\"firmware\":\"%s\",\"active\":%d,"
-               "\"frames\":%llu,",
+               "\"frames\":%llu,\"hz\":%u,",
                (unsigned)rev,
                tel.connected ? "true" : "false",
                (unsigned)tel.vid, (unsigned)tel.pid,
                tel.model, tel.firmware, active,
-               (unsigned long long)tel.frames);
+               (unsigned long long)tel.frames, (unsigned)tel.poll_hz);
 
     len = jadd(out, cap, len,
                "\"drift\":{\"ready\":%s,\"lx\":%d,\"ly\":%d,\"rx\":%d,\"ry\":%d},",
@@ -591,6 +603,11 @@ static size_t build_state_json(char *out, size_t cap)
                (unsigned)tel.out_rx, (unsigned)tel.out_ry,
                (unsigned)tel.out_l2, (unsigned)tel.out_r2,
                (unsigned)tel.out_buttons);
+
+    /* v1.4 button matrix: the raw word before tuning and the word the virtual
+     * pad actually receives, so a masked press can be seen as masked. */
+    len = jadd(out, cap, len, "\"btns\":{\"raw\":%u,\"out\":%u},",
+               (unsigned)tel.raw_buttons, (unsigned)tel.out_buttons);
 
     len = jadd(out, cap, len,
                "\"edge\":{\"lb\":%s,\"rb\":%s,\"fnl\":%s,\"fnr\":%s},",
@@ -717,9 +734,9 @@ static size_t build_live_json(char *out, size_t cap)
 
     len = jadd(out, cap, len,
                "{\"rev\":%u,\"pad\":%d,\"connected\":%s,\"frames\":%llu,"
-               "\"active\":%d,\"mute\":%s,",
+               "\"hz\":%u,\"active\":%d,\"mute\":%s,",
                (unsigned)rev, view, tel.connected ? "true" : "false",
-               (unsigned long long)tel.frames, active,
+               (unsigned long long)tel.frames, (unsigned)tel.poll_hz, active,
                tel.mute ? "true" : "false");
 
     len = jadd(out, cap, len, "\"battery\":{\"pct\":%u,\"state\":%u},",
@@ -738,6 +755,9 @@ static size_t build_live_json(char *out, size_t cap)
                (unsigned)tel.out_lx, (unsigned)tel.out_ly,
                (unsigned)tel.out_rx, (unsigned)tel.out_ry,
                (unsigned)tel.out_l2, (unsigned)tel.out_r2);
+
+    len = jadd(out, cap, len, "\"btns\":{\"raw\":%u,\"out\":%u},",
+               (unsigned)tel.raw_buttons, (unsigned)tel.out_buttons);
 
     len = jadd(out, cap, len,
                "\"drift\":{\"ready\":%s,\"lx\":%d,\"ly\":%d,\"rx\":%d,\"ry\":%d},",
@@ -927,6 +947,277 @@ static void handle_rebind(int fd, int blen, const dsplus_req_ctx_t *ctx)
     DSPLUS_LOG("webui rebind pad=%d%s", pad, busy ? " (already queued)" : "");
 
     respond_json(fd, 200, "OK", k_ok_true);
+}
+
+/* ---- v1.4 live output: rumble + preview ---------------------------------
+ *
+ * Both handlers only fill a per-pad queue slot. The input loop owns /dev/hid,
+ * pops the slot between two transform passes and writes Output Report 0x02
+ * itself, so an HTTP request can never race the USB frame. Neither handler
+ * touches a .cfg file or the running profile: a preview is a look, not a save,
+ * and a rumble pulse stops on its own.
+ */
+
+/* Parse one 0..255 motor level. Returns 0 on success. */
+static int parse_motor(const char *val, uint8_t *out)
+{
+    char *end = NULL;
+    long v;
+
+    if (!val || !*val)
+        return -1;
+
+    v = strtol(val, &end, 10);
+    if (end == val || *end != '\0' || v < 0 || v > 255)
+        return -1;
+
+    *out = (uint8_t)v;
+    return 0;
+}
+
+/* POST /api/rumble: left=0..255, right=0..255, ms=100..1500 (default 500).
+ * Optional pad=0|1; absent means the pad the page is viewing. */
+static void handle_rumble(int fd, int blen, const dsplus_req_ctx_t *ctx)
+{
+    char text[16];
+    uint8_t left = 0, right = 0;
+    int ms = 500;
+    int pad;
+
+    if (body_value(g_body, blen, "left", text, sizeof(text)) != 0 ||
+        parse_motor(text, &left) != 0) {
+        log_400(ctx, "left must be 0..255");
+        respond_text(fd, 400, "Bad Request", "left must be 0..255\n");
+        return;
+    }
+
+    if (body_value(g_body, blen, "right", text, sizeof(text)) != 0 ||
+        parse_motor(text, &right) != 0) {
+        log_400(ctx, "right must be 0..255");
+        respond_text(fd, 400, "Bad Request", "right must be 0..255\n");
+        return;
+    }
+
+    if (body_value(g_body, blen, "ms", text, sizeof(text)) == 0) {
+        char *end = NULL;
+        long v = strtol(text, &end, 10);
+
+        if (end == text || *end != '\0' || v < 100 || v > 1500) {
+            log_400(ctx, "ms must be 100..1500");
+            respond_text(fd, 400, "Bad Request", "ms must be 100..1500\n");
+            return;
+        }
+        ms = (int)v;
+    }
+
+    pthread_mutex_lock(&g_state.lock);
+
+    pad = g_state.view_pad;
+    if (pad < 0 || pad >= DSPLUS_MAX_PADS)
+        pad = 0;
+
+    if (body_value(g_body, blen, "pad", text, sizeof(text)) == 0) {
+        char *end = NULL;
+        long v = strtol(text, &end, 10);
+
+        if (end == text || *end != '\0' || v < 0 || v >= DSPLUS_MAX_PADS) {
+            pthread_mutex_unlock(&g_state.lock);
+            log_400(ctx, "pad out of range");
+            respond_text(fd, 400, "Bad Request", "pad must be 0 or 1\n");
+            return;
+        }
+        pad = (int)v;
+    }
+
+    g_state.pending_rumble[pad] = true;
+    g_state.rumble_left[pad] = left;
+    g_state.rumble_right[pad] = right;
+    g_state.rumble_ms[pad] = (uint16_t)ms;
+
+    pthread_mutex_unlock(&g_state.lock);
+
+    DSPLUS_LOG("webui rumble pad=%d L=%u R=%u ms=%d", pad,
+               (unsigned)left, (unsigned)right, ms);
+
+    snprintf(g_json, sizeof(g_json),
+             "{\"ok\":true,\"pad\":%d,\"left\":%u,\"right\":%u,\"ms\":%d}",
+             pad, (unsigned)left, (unsigned)right, ms);
+
+    respond_json(fd, 200, "OK", g_json);
+}
+
+/* Trigger effect from a form value: the UI sends the mode name, and a bare
+ * number is accepted too so a hand-written probe still works. */
+static int parse_trig_mode(const char *val, dsplus_trig_mode_t *out)
+{
+    static const char *const names[] = {
+        "OFF", "HAIR_WALL", "CLICK_STOP", "RIGID"
+    };
+
+    if (!val || !*val)
+        return -1;
+
+    for (int i = 0; i < 4; i++) {
+        if (strcasecmp(val, names[i]) == 0) {
+            *out = (dsplus_trig_mode_t)i;
+            return 0;
+        }
+    }
+
+    if (*val >= '0' && *val <= '9') {
+        char *end = NULL;
+        long v = strtol(val, &end, 10);
+
+        if (end != val && *end == '\0' && v >= 0 && v <= 3) {
+            *out = (dsplus_trig_mode_t)v;
+            return 0;
+        }
+    }
+
+    return -1;
+}
+
+/* One trigger field group: mode/start/strength for l2 or r2. Values left out
+ * of the body keep what the profile already has, so a lightbar-only preview is
+ * legal. Returns 0 on success. */
+static int parse_trig_group(const char *body, int blen, const char *prefix,
+                            dsplus_trigger_cfg_t *cfg)
+{
+    char key[16];
+    char text[16];
+
+    snprintf(key, sizeof(key), "%s_mode", prefix);
+    if (body_value(body, blen, key, text, sizeof(text)) == 0 &&
+        parse_trig_mode(text, &cfg->mode) != 0)
+        return -1;
+
+    snprintf(key, sizeof(key), "%s_start", prefix);
+    if (body_value(body, blen, key, text, sizeof(text)) == 0) {
+        char *end = NULL;
+        long v = strtol(text, &end, 10);
+
+        if (end == text || *end != '\0' || v < 0 || v > 9)
+            return -1;
+        cfg->start_zone = (uint8_t)v;
+    }
+
+    snprintf(key, sizeof(key), "%s_strength", prefix);
+    if (body_value(body, blen, key, text, sizeof(text)) == 0) {
+        char *end = NULL;
+        long v = strtol(text, &end, 10);
+
+        if (end == text || *end != '\0' || v < 0 || v > 8)
+            return -1;
+        cfg->strength = (uint8_t)v;
+    }
+
+    return 0;
+}
+
+/* Parse one 0..255 colour channel. */
+static int parse_channel(const char *val, uint8_t *out)
+{
+    return parse_motor(val, out);
+}
+
+/* POST /api/preview: apply the lightbar colour and both trigger effects the
+ * page is showing to the viewed pad, in RAM only. Anything omitted keeps the
+ * profile's value, so the Triggers tab can change one trigger without having to
+ * echo the whole profile back. */
+static void handle_preview(int fd, int blen, const dsplus_req_ctx_t *ctx)
+{
+    char text[16];
+    dsplus_preview_t pv;
+    const dsplus_profile_t *base;
+    int pad;
+    int slot;
+
+    pthread_mutex_lock(&g_state.lock);
+
+    pad = g_state.view_pad;
+    if (pad < 0 || pad >= DSPLUS_MAX_PADS)
+        pad = 0;
+
+    if (body_value(g_body, blen, "pad", text, sizeof(text)) == 0) {
+        char *end = NULL;
+        long v = strtol(text, &end, 10);
+
+        if (end == text || *end != '\0' || v < 0 || v >= DSPLUS_MAX_PADS) {
+            pthread_mutex_unlock(&g_state.lock);
+            log_400(ctx, "pad out of range");
+            respond_text(fd, 400, "Bad Request", "pad must be 0 or 1\n");
+            return;
+        }
+        pad = (int)v;
+    }
+
+    /* Start from the slot this pad is running, so omitted fields mean
+     * "unchanged" instead of "zero". */
+    slot = g_state.pad_slots[pad];
+    if (slot < 0 || slot >= DSPLUS_PROFILE_SLOTS)
+        slot = 0;
+
+    base = &g_state.profiles[slot];
+    pv.l2 = base->l2;
+    pv.r2 = base->r2;
+    pv.r = base->led_r;
+    pv.g = base->led_g;
+    pv.b = base->led_b;
+
+    pthread_mutex_unlock(&g_state.lock);
+
+    if (body_value(g_body, blen, "r", text, sizeof(text)) == 0 &&
+        parse_channel(text, &pv.r) != 0) {
+        log_400(ctx, "r must be 0..255");
+        respond_text(fd, 400, "Bad Request", "r must be 0..255\n");
+        return;
+    }
+
+    if (body_value(g_body, blen, "g", text, sizeof(text)) == 0 &&
+        parse_channel(text, &pv.g) != 0) {
+        log_400(ctx, "g must be 0..255");
+        respond_text(fd, 400, "Bad Request", "g must be 0..255\n");
+        return;
+    }
+
+    if (body_value(g_body, blen, "b", text, sizeof(text)) == 0 &&
+        parse_channel(text, &pv.b) != 0) {
+        log_400(ctx, "b must be 0..255");
+        respond_text(fd, 400, "Bad Request", "b must be 0..255\n");
+        return;
+    }
+
+    if (parse_trig_group(g_body, blen, "l2", &pv.l2) != 0) {
+        log_400(ctx, "bad l2 effect");
+        respond_text(fd, 400, "Bad Request",
+                     "l2 mode/start/strength invalid\n");
+        return;
+    }
+
+    if (parse_trig_group(g_body, blen, "r2", &pv.r2) != 0) {
+        log_400(ctx, "bad r2 effect");
+        respond_text(fd, 400, "Bad Request",
+                     "r2 mode/start/strength invalid\n");
+        return;
+    }
+
+    pthread_mutex_lock(&g_state.lock);
+    g_state.preview[pad] = pv;
+    g_state.pending_preview[pad] = true;
+    pthread_mutex_unlock(&g_state.lock);
+
+    DSPLUS_LOG("webui preview pad=%d rgb=%u/%u/%u l2=%d r2=%d", pad,
+               (unsigned)pv.r, (unsigned)pv.g, (unsigned)pv.b,
+               (int)pv.l2.mode, (int)pv.r2.mode);
+
+    snprintf(g_json, sizeof(g_json),
+             "{\"ok\":true,\"pad\":%d,\"rgb\":[%u,%u,%u],"
+             "\"l2\":\"%s\",\"r2\":\"%s\"}",
+             pad, (unsigned)pv.r, (unsigned)pv.g, (unsigned)pv.b,
+             dsplus_trig_mode_name(pv.l2.mode),
+             dsplus_trig_mode_name(pv.r2.mode));
+
+    respond_json(fd, 200, "OK", g_json);
 }
 
 /* POST /api/toasts: the one global UI preference plus a plumbing test.
@@ -1429,6 +1720,16 @@ static void handle_client(int fd)
         return;
     }
 
+    if (is_post && strcmp(target, "/api/rumble") == 0) {
+        handle_rumble(fd, have, &ctx);
+        return;
+    }
+
+    if (is_post && strcmp(target, "/api/preview") == 0) {
+        handle_preview(fd, have, &ctx);
+        return;
+    }
+
     if (is_post && strcmp(target, "/api/toasts") == 0) {
         handle_toasts(fd, have, &ctx);
         return;
@@ -1832,6 +2133,52 @@ uint32_t dsplus_webui_take_rebind_mask(void)
     pthread_mutex_unlock(&g_state.lock);
 
     return mask;
+}
+
+bool dsplus_webui_take_rumble(int pad, uint8_t *left, uint8_t *right,
+                              uint16_t *ms)
+{
+    bool pending;
+
+    if (!g_started || pad < 0 || pad >= DSPLUS_MAX_PADS)
+        return false;
+
+    pthread_mutex_lock(&g_state.lock);
+
+    pending = g_state.pending_rumble[pad];
+    if (pending) {
+        if (left)
+            *left = g_state.rumble_left[pad];
+        if (right)
+            *right = g_state.rumble_right[pad];
+        if (ms)
+            *ms = g_state.rumble_ms[pad];
+        g_state.pending_rumble[pad] = false;
+    }
+
+    pthread_mutex_unlock(&g_state.lock);
+
+    return pending;
+}
+
+bool dsplus_webui_take_preview(int pad, dsplus_preview_t *out)
+{
+    bool pending;
+
+    if (!g_started || pad < 0 || pad >= DSPLUS_MAX_PADS || !out)
+        return false;
+
+    pthread_mutex_lock(&g_state.lock);
+
+    pending = g_state.pending_preview[pad];
+    if (pending) {
+        *out = g_state.preview[pad];
+        g_state.pending_preview[pad] = false;
+    }
+
+    pthread_mutex_unlock(&g_state.lock);
+
+    return pending;
 }
 
 

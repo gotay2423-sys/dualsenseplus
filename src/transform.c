@@ -286,10 +286,29 @@ static void tune_stick(const dsplus_stick_cfg_t *cfg, int centre_x,
                      (uint32_t)(usable - dz));
     int curved = apply_curve(cfg->curve, norm, cfg->curve_adj);
 
+    /* v1.4 anti-deadzone: remap the output magnitude into [floor, 127] so the
+     * small deflections just outside the deadzone still produce a usable
+     * signal. The direction is untouched, so neutral stays on the axis. */
+    {
+        int floor_n = DSPLUS_STICK_HALF * clamp_int(cfg->anti_dz, 0, 30) / 100;
+
+        if (floor_n > 0 && floor_n < DSPLUS_STICK_HALF)
+            curved = floor_n +
+                     (curved * (DSPLUS_STICK_HALF - floor_n)) / DSPLUS_STICK_HALF;
+    }
+
     /* Always centred on the neutral axis: the profile's centre offset shifts
      * the deadzone origin above, it must not shift where neutral lands. */
-    *out_x = clamp_u8(DSPLUS_STICK_CENTRE + (dx * curved) / (int)mag);
-    *out_y = clamp_u8(DSPLUS_STICK_CENTRE + (dy * curved) / (int)mag);
+    int out_xv = DSPLUS_STICK_CENTRE + (dx * curved) / (int)mag;
+    int out_yv = DSPLUS_STICK_CENTRE + (dy * curved) / (int)mag;
+
+    /* v1.4 invert Y: Sony ships Y increasing downwards, so a player who thinks
+     * in screen axes asks for 256 - y. Clamped, because 0 and 255 are valid. */
+    if (cfg->invert_y)
+        out_yv = 256 - out_yv;
+
+    *out_x = clamp_u8(out_xv);
+    *out_y = clamp_u8(out_yv);
 }
 
 static uint8_t tune_trigger(const dsplus_trigger_cfg_t *cfg, uint8_t raw)
