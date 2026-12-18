@@ -1,0 +1,64 @@
+name: Firmware & Compatibility Report
+description: Report PS5 firmware, controller, or Windows compatibility results for DualSensePlus+
+title: "[Report] PS5 FW / Platform: "
+labels: ["compatibility"]
+body:
+  - type: input
+    id: firmware
+    attributes:
+      label: PS5 Firmware
+      description: Firmware version tested (or "N/A" for Windows-only reports).
+      placeholder: e.g., 13.60, 10.01, N/A
+    validations:
+      required: true
+
+  - type: input
+    id: loader
+    attributes:
+      label: Payload Loader
+      description: Loader or host used to send or launch dualsenseplus.elf (or "N/A" for Windows-only).
+      placeholder: e.g., nexHEN, elfldr (port 9021), send_payload.py
+    validations:
+      required: false
+
+  - type: dropdown
+    id: controller
+    attributes:
+      label: Controller
+      options:
+        - DualSense (0CE6)
+        - DualSense Edge (0DF2)
+        - Other
+    validations:
+      required: true
+
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Platform
+      options:
+        - PS5
+        - Windows
+        - Both
+    validations:
+      required: true
+
+  - type: textarea
+    id: results
+    attributes:
+      label: What worked / issues
+      description: Summarize what worked (USB detection, virtual pad, tuning, Test Lock, Web UI, etc.) and any issues encountered.
+      placeholder: |
+        - Worked: ...
+        - Issues: ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Notes / Logs
+      description: Optional klog, dsplus.log snippet, or extra environment details.
+      render: text
+    validations:
+      required: false

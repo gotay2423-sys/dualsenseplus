@@ -1,30 +1,46 @@
 # DualSensePlus+
 
-A single C payload for **PS5 firmware 13.60**, built with
+A single C payload for **PS5** (verified on firmware **13.60**) and native **Windows PC** companion, built with
 [ps5-payload-dev/sdk](https://github.com/ps5-payload-dev/sdk), that owns up to
 **two USB DualSense / DualSense Edge controllers at the same time**, retunes
 them in userspace, and plays them back through two persistent `/dev/hid`
-virtual pads with no game involvement.
+virtual pads (or ViGEm/Workbench on Windows) with no game involvement.
+
+## Quick Start
+
+- **PS5:** Send `dualsenseplus.elf` via your payload loader or add it directly in nexHEN on the console, then open `http://127.0.0.1:8899` or `http://<PS5_IP>:8899`.
+- **Windows PC:** Run `DualSensePlus.exe` (or `DualSensePlus.exe --lan` to tune from an iPhone via Safari → Add to Home Screen).
+- **Key Controls:** Hold `CREATE + OPTIONS` for 800 ms to toggle **Test Lock** (mutes virtual pad output while keeping live telemetry active, with a 15 s idle auto-unlock). Starting a Circularity test on PS5 enables Test Lock automatically. Hold `L3 + R3` for 1 s to cycle profile slots.
+- **Quick Notes:** USB-first (connect controllers via USB). Hardware `0x82` NVS stick calibration is explicitly gated behind a confirmation prompt—only use it if you intend to write calibration data to the controller. Unsigned Windows `.exe` builds may trigger a Windows SmartScreen prompt; click **More info → Run anyway** if you built or downloaded it from the official release.
+
+## Firmware Compatibility
+
+| PS5 Firmware | DualSense (`0CE6`) | DualSense Edge (`0DF2`) | Status |
+| --- | --- | --- | --- |
+| **13.60** | Verified | Verified | Verified |
+| Other firmwares | Untested | Untested | Untested — open an issue to report |
+
+## Overview
 
 What it does, in one payload:
 
 1. takes a USB controller away from the PS5's own `uhid` driver through the
    FreeBSD `ugen` nodes on `/dev/usb`, and **verifies** the detach rather than
    assuming it;
-2. reads identity, firmware and read-only NVS lock state once per connect;
+2. reads identity, firmware, and read-only NVS lock state once per connect;
 3. owns **two** controllers at once, re-scans for a missing one without
    disturbing the other, and never confuses the two nodes;
-4. transforms live input - per-stick deadzone / outer clamp / anti-deadzone
-   floor / centre offset / Y invert / six response curves, per-trigger deadzone
+4. transforms live input — per-stick deadzone / outer clamp / anti-deadzone
+   floor / center offset / Y invert / six response curves, per-trigger deadzone
    and hair trigger, an 18-source button remap, hardware adaptive triggers,
-   lightbar and player LEDs;
+   lightbar, and player LEDs;
 5. hands the result back through its own persistent virtual pad, so the home
-   screen and games see a normal DualSense - including across cable pulls;
+   screen and games see a normal DualSense — including across cable pulls;
 6. serves a self-contained mobile web UI on port **8899** with live telemetry,
    every tuning value, profile export/import, the gated calibration wizard,
    rumble test pulses and a RAM-only effect preview, and a clean remote stop;
-7. reports what happened on the TV itself - ready, connected, profile changed,
-   calibration result, stopped - through non-blocking on-screen toasts that
+7. reports what happened on the TV itself — ready, connected, profile changed,
+   calibration result, stopped — through non-blocking on-screen toasts that
    never touch the input loop.
 
 **Deliberately absent:** any game hook, any `libScePad` patching, any automatic
@@ -155,8 +171,8 @@ every launch and flushed per line, so it always describes the running instance.
 
 `/data/dualsenseplus/dsplus.pid` holds the running pid; `SIGTERM` / `SIGINT`
 delete both virtual pads, close every ugen descriptor and remove the pid file.
-`/data/dualsenseplus/settings.cfg` holds global UI preferences - today just
-`toasts_enabled=0|1` (see [TV toasts](#tv-toasts-v11a)).
+`/data/dualsenseplus/settings.cfg` holds global UI preferences (`toasts_enabled=0|1`
+and `slot_haptic=0|1`; see [TV toasts](#tv-toasts-v11a)).
 `/data/dualsenseplus/bind_user` is the optional player 1 user-id override (see
 [User binding](#user-binding-v11c)).
 
@@ -215,13 +231,13 @@ Field values differ per unit; the shape is what matters. A second controller
 adds the same block again with a `p2` prefix and its own `usb B.A` node. The
 rate line is measured, not assumed.
 
-## Behaviour
+## Behavior
 
 | Situation | What happens |
 | --- | --- |
 | One controller connected | HID interface located in the config descriptor, Sony's driver detached and verified gone, interface claimed, banner logged, 500 ms drift sampled |
 | Second controller connected | player 2's virtual pad is registered once, its banner logged, its own drift sampled; player 1 is untouched |
-| Stick inside its profile deadzone | reported dead centre, rescaled to full travel beyond it |
+| Stick inside its profile deadzone | reported dead center, rescaled to full travel beyond it |
 | Circularity test on (v1.3) | the console stores each 5 degree sector's furthest radius on every parsed USB frame, so a fast pass cannot be missed between polls; the page only mirrors the 72 bins |
 | `POST /api/rumble` (v1.4) | one 48-byte report 0x02 with the requested motor levels; the input loop writes it and stops the motors itself at the deadline, on disconnect, or on shutdown |
 | `POST /api/preview` (v1.4) | lightbar and trigger blocks of a report 0x02 built from the form, applied in RAM; the slot file and the running profile are untouched |
@@ -256,7 +272,7 @@ four slots; each player has its own active slot at runtime.
 | --- | --- | --- |
 | 0 | Default | 5% inner deadzone both sticks, LINEAR, blue lightbar |
 | 1 | FPS Crisp | LS 6% / RS 5% inner, QUICK on RS, L2 HAIR_WALL and R2 CLICK_STOP at strength 8 |
-| 2 | Anti-Drift | 14% inner both sticks, PRECISE, captured resting drift as centre |
+| 2 | Anti-Drift | 14% inner both sticks, PRECISE, captured resting drift as center |
 | 3 | Remap Test | Cross/Circle swapped, otherwise slot 0 |
 
 Every file is `key=value`, one per line; `#` starts a comment and unknown keys
@@ -278,7 +294,7 @@ are ignored:
 | `l2_trig_mode`, `r2_trig_mode` | `OFF`, `HAIR_WALL`, `CLICK_STOP`, `RIGID` |
 | `l2_trig_start`, `r2_trig_start` | 0..9, where the hardware effect starts |
 | `l2_trig_strength`, `r2_trig_strength` | 1..8, effect force |
-| `led_r`, `led_g`, `led_b` | 0..255, lightbar colour for the slot |
+| `led_r`, `led_g`, `led_b` | 0..255, lightbar color for the slot |
 | `remap_<source>` | a standard button name, or `none` |
 | `remap2_<source>` | a second button for a chord, or `none` |
 | `turbo_mask`, `toggle_mask` | comma list of standard buttons |
@@ -336,7 +352,7 @@ ELF. Open it from a phone on the same network.
 | `GET /api/export` | `?slot=0..3` optional | that slot as `.cfg` text (default: the viewed pad's slot) |
 | `POST /api/circ` | `op=start\|stop\|clear\|source` (+ `src=raw\|out`) | start/stop/clear the hardware-rate circularity sweep, or switch it between raw and transformed input (v1.3) |
 | `POST /api/rumble` | `left=0..255`, `right=0..255`, `ms=100..1500`, `pad=0\|1` optional | run one rumble pulse on the viewed pad; it stops by itself (v1.4) |
-| `POST /api/preview` | `r`/`g`/`b` and `l2_*`/`r2_*` (`mode`, `start`, `strength`), `pad` optional | push a lightbar colour and both trigger effects to the pad in RAM; nothing is saved (v1.4) |
+| `POST /api/preview` | `r`/`g`/`b` and `l2_*`/`r2_*` (`mode`, `start`, `strength`), `pad` optional | push a lightbar color and both trigger effects to the pad in RAM; nothing is saved (v1.4) |
 | `POST /api/pad` | `pad=0\|1` | switch which player the page views |
 | `POST /api/rebind` | `pad=0\|1` optional | re-attach that pad (default: the viewed one) to the current SceUserService user |
 | `POST /api/select` | `slot=0..3` | switch the viewed pad's slot (player 1 also persists it) |
@@ -373,17 +389,17 @@ NVS and the binding.
 Above the stick canvases sits the **P1 / P2 switcher** - a dot plus model and
 slot per player, `Disconnected` when that player has no controller. Each stick is
 drawn as an instrument (v1.3): faint dashed square limit and halfway ring, a
-crisp unit circle with a centre crosshair, the 72-sector circularity sweep as
+crisp unit circle with a center crosshair, the 72-sector circularity sweep as
 translucent cyan wedges with magenta overshoot past the rim and a 1.5 px polyline
 joining the visited sector peaks, plus live deadzone and outer-clamp rings that
 follow the unsaved sliders. The raw point is a hollow 4 px ring, the transformed
-point a 3 px solid dot joined to centre by a 1 px vector, the drift baseline a
+point a 3 px solid dot joined to center by a 1 px vector, the drift baseline a
 tiny amber crosshair, and the whole sweep is sampled on the console on every
 parsed USB frame - not in the browser. **4x Zoom** scales the points four times
-around centre, clips them to the circle, draws 5/10/15/20% rings and hides the
+around center, clips them to the circle, draws 5/10/15/20% rings and hides the
 wedge fill. Below that: a **mini 1920x1080 touchpad** with a live dot per
 contact and a one-line **gyro / accel** readout (v1.2), L2/R2 bars, Edge
-LB/RB/FnL/FnR state, battery percentage/state, mute, the lightbar colour, a live
+LB/RB/FnL/FnR state, battery percentage/state, mute, the lightbar color, a live
 response-curve graph per stick that follows the unsaved sliders, the full tuning
 form per slot with Apply & Save / Reset Slot, chord / turbo / toggle controls,
 the two passthrough checkboxes, Export and Import, the calibration wizard, a
@@ -398,11 +414,11 @@ received the press, amber dashed when the controller is pressed but the profile
 masked it, so a remap or turbo rule is visible as it happens. The Calibration tab gains a **Center & jitter** readout -
 resting offset from `0.0000` and peak-to-peak wobble over a one-second window
 that ignores anything past 25% deflection - a **Save Baseline** card that freezes
-the resting centre and the last circularity error for a before/after table, and a
+the resting center and the last circularity error for a before/after table, and a
 **Rumble test** card with Test Left / Test Right / Both. Each stick group gains
 an **anti-deadzone floor** slider (0..30 %, mirrored in the curve graph) and an
 **invert Y** checkbox; the Triggers and Profile tabs each get **Preview on
-Controller**, which sends the lightbar colour and both trigger effects the form
+Controller**, which sends the lightbar color and both trigger effects the form
 is showing without writing the slot.
 
 The server is a single thread with 2 s socket timeouts and a short mutex around
@@ -418,7 +434,7 @@ a calibration finished, the payload stopped.
 
 | When | Toast |
 | --- | --- |
-| start-up, once the web UI is up | `DualSensePlus+ v1.4 Ready` / `Web UI: port 8899` |
+| start-up, once the web UI is up | `DualSensePlus+ v1.7 Ready` / `Web UI: port 8899` |
 | L3+R3, Edge Fn+face, `POST /api/select` | `DualSensePlus+ [P1]: Slot 1 - FPS Crisp` |
 | controller attached / cable out | `DualSensePlus+ [P1]: DualSense Edge connected` / `... disconnected` |
 | Phase 3B store, lock, or any failure | `DualSensePlus+ [P1]: cal ok - centre stored, NVS LOCKED` |
@@ -462,7 +478,7 @@ the neutral state instead (no contact, zero motion, identity orientation).
 
 ## Calibration (Phase 3B, gated)
 
-The wizard drives a guided centre and range pass over report `0x82` / `0x83`.
+The wizard drives a guided center and range pass over report `0x82` / `0x83`.
 `POST /api/calibrate` validates `op`, refuses a disconnected controller or any
 PID other than `054C:0CE6` with 400, answers 409 while a step is in flight, and
 rejects `permanent=1` without `confirm=YES`. The HTTP thread never touches the
@@ -470,7 +486,7 @@ controller: it queues one op for one pad, and the input loop runs it on that
 pad, unlocks NVS only for a permanent Begin, and always re-locks after a Finish
 even when the store failed. Temporary mode writes RAM only, so it reverts on
 unplug. A successful store restarts that pad's software drift baseline so the
-live canvases match the new centre.
+live canvases match the new center.
 
 ## Layout
 
@@ -581,3 +597,9 @@ send_payload.py           TCP sender, hot-redeploy via /api/shutdown, --follow
   is deliberately not called; klog plus the log file cover the same ground.
 - Payloads share one pid inside the payload host, so the pid guard reports when
   it cannot distinguish two instances instead of guessing.
+
+---
+
+**License:** Copyright (C) 2026 gotay2423-sys — Licensed under the GNU General Public License v3.0 (GPL-3.0). See [LICENSE](LICENSE) for details.
+
+**Disclaimer:** PlayStation, PS5, DualSense, and DualSense Edge are trademarks of Sony Interactive Entertainment Inc. DualSensePlus+ is an independent open-source project and is not affiliated with or endorsed by Sony.
