@@ -1,0 +1,31 @@
+name: Enhancement Request
+description: Suggest a feature or improvement for DualSensePlus+
+title: "[Enhancement]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: Feature / Enhancement Summary
+      description: Briefly describe the feature or improvement you'd like to see.
+    validations:
+      required: true
+
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Platform
+      options:
+        - PS5
+        - Windows
+        - Both
+    validations:
+      required: true
+
+  - type: textarea
+    id: rationale
+    attributes:
+      label: Why it helps
+      description: Explain how this would improve your workflow, tuning, or compatibility.
+    validations:
+      required: true

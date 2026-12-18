@@ -1,0 +1,331 @@
+name: Discord Tracker
+
+on:
+  release:
+    types: [published]
+  issues:
+    types: [opened, closed, reopened]
+  workflow_dispatch:
+    inputs:
+      test_type:
+        description: "Preview a color-coded Discord embed"
+        required: true
+        default: release
+        type: choice
+        options:
+          - release
+          - firmware-report
+          - enhancement
+          - issue-opened
+          - issue-closed
+
+permissions:
+  contents: read
+
+jobs:
+  notify:
+    name: Send Discord Notification
+    runs-on: ubuntu-latest
+    steps:
+      - name: Build and POST Discord embed
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_PATH: ${{ github.event_path }}
+          REPOSITORY: ${{ github.repository }}
+          ACTOR: ${{ github.actor }}
+          TEST_TYPE: ${{ inputs.test_type }}
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import sys
+          import urllib.error
+          import urllib.request
+          from datetime import datetime, timezone
+
+          COLOR_RELEASE = 3066993       # Green  (#2ECC71)
+          COLOR_ENHANCEMENT = 10181046  # Purple (#9B59B6)
+          COLOR_FIRMWARE = 3447003      # Blue   (#3498DB)
+          COLOR_ISSUE_OPEN = 15158332   # Red    (#E74C3C)
+          COLOR_ISSUE_CLOSED = 9807270  # Gray   (#95A5A6)
+
+          MAX_TITLE = 250
+          MAX_DESC = 500
+          FOOTER_TEXT = "DualSensePlus+ Tracker"
+
+          def truncate(text: str, limit: int) -> str:
+              text = (text or "").strip()
+              if not text:
+                  return ""
+              if len(text) <= limit:
+                  return text
+              return text[: limit - 1].rstrip() + "…"
+
+          def build_embed(event_name: str, event: dict, repo: str, actor: str, test_type: str) -> dict | None:
+              now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+              base = {
+                  "timestamp": now_iso,
+                  "footer": {"text": FOOTER_TEXT},
+              }
+
+              if event_name == "release":
+                  rel = event.get("release") or {}
+                  tag = rel.get("tag_name") or rel.get("name") or "new"
+                  url = rel.get("html_url") or f"https://github.com/{repo}/releases"
+                  body = truncate(rel.get("body") or "", MAX_DESC) or "_No release notes provided._"
+                  assets = rel.get("assets") or []
+
+                  downloads = []
+                  for a in assets:
+                      name = a.get("name") or ""
+                      dl = a.get("browser_download_url") or ""
+                      if dl and (
+                          name.endswith(".elf")
+                          or name.endswith(".exe")
+                          or name == "SHA256SUMS.txt"
+                      ):
+                          downloads.append(f"• [{name}]({dl})")
+
+                  fields = [{"name": "Release", "value": f"[View {tag}]({url})", "inline": False}]
+                  if downloads:
+                      fields.append(
+                          {"name": "Downloads", "value": "\n".join(downloads), "inline": False}
+                      )
+
+                  base.update(
+                      {
+                          "title": truncate(f"DualSensePlus+ {tag} Released", MAX_TITLE),
+                          "url": url,
+                          "color": COLOR_RELEASE,
+                          "description": body,
+                          "fields": fields,
+                      }
+                  )
+                  return base
+
+              if event_name == "issues":
+                  action = (event.get("action") or "opened").lower()
+                  issue = event.get("issue") or {}
+                  num = issue.get("number", 0)
+                  raw_title = issue.get("title") or "Untitled"
+                  url = issue.get("html_url") or f"https://github.com/{repo}/issues/{num}"
+                  author = (issue.get("user") or {}).get("login") or "unknown"
+                  labels = [
+                      lbl.get("name", "")
+                      for lbl in (issue.get("labels") or [])
+                      if lbl.get("name")
+                  ]
+                  labels_lower = {lbl.lower() for lbl in labels}
+                  body = truncate(issue.get("body") or "", MAX_DESC) or "_No description provided._"
+
+                  if action == "closed":
+                      base.update(
+                          {
+                              "title": truncate(f"Issue Closed #{num}: {raw_title}", MAX_TITLE),
+                              "url": url,
+                              "color": COLOR_ISSUE_CLOSED,
+                              "fields": [
+                                  {"name": "Author", "value": f"`{author}`", "inline": True},
+                                  {"name": "Link", "value": f"[View #{num}]({url})", "inline": True},
+                              ],
+                          }
+                      )
+                      return base
+
+                  if "enhancement" in labels_lower:
+                      base.update(
+                          {
+                              "title": truncate(f"Enhancement #{num}: {raw_title}", MAX_TITLE),
+                              "url": url,
+                              "color": COLOR_ENHANCEMENT,
+                              "description": body,
+                              "fields": [
+                                  {"name": "Author", "value": f"`{author}`", "inline": True},
+                                  {"name": "Link", "value": f"[View #{num}]({url})", "inline": True},
+                              ],
+                          }
+                      )
+                      return base
+
+                  if "firmware-report" in labels_lower or "compatibility" in labels_lower:
+                      base.update(
+                          {
+                              "title": truncate(f"Firmware Report #{num}: {raw_title}", MAX_TITLE),
+                              "url": url,
+                              "color": COLOR_FIRMWARE,
+                              "description": body,
+                              "fields": [
+                                  {"name": "Author", "value": f"`{author}`", "inline": True},
+                                  {"name": "Link", "value": f"[View #{num}]({url})", "inline": True},
+                              ],
+                          }
+                      )
+                      return base
+
+                  verb = "Reopened" if action == "reopened" else "Opened"
+                  base.update(
+                      {
+                          "title": truncate(f"Issue {verb} #{num}: {raw_title}", MAX_TITLE),
+                          "url": url,
+                          "color": COLOR_ISSUE_OPEN,
+                          "description": body,
+                          "fields": [
+                              {"name": "Author", "value": f"`{author}`", "inline": True},
+                              {
+                                  "name": "Labels",
+                                  "value": ", ".join(f"`{lbl}`" for lbl in labels) if labels else "_none_",
+                                  "inline": True,
+                              },
+                              {"name": "Link", "value": f"[View #{num}]({url})", "inline": True},
+                          ],
+                      }
+                  )
+                  return base
+
+              if event_name == "workflow_dispatch":
+                  repo_url = f"https://github.com/{repo}"
+                  samples = {
+                      "release": (
+                          "release",
+                          {
+                              "release": {
+                                  "tag_name": "v1.8",
+                                  "html_url": f"{repo_url}/releases/tag/v1.8",
+                                  "body": "Preview ping: **Release** embed with download bullets.",
+                                  "assets": [
+                                      {
+                                          "name": "dualsenseplus.elf",
+                                          "browser_download_url": f"{repo_url}/releases/download/v1.8/dualsenseplus.elf",
+                                      },
+                                      {
+                                          "name": "DualSensePlus.exe",
+                                          "browser_download_url": f"{repo_url}/releases/download/v1.8/DualSensePlus.exe",
+                                      },
+                                      {
+                                          "name": "SHA256SUMS.txt",
+                                          "browser_download_url": f"{repo_url}/releases/download/v1.8/SHA256SUMS.txt",
+                                      },
+                                  ],
+                              }
+                          },
+                      ),
+                      "firmware-report": (
+                          "issues",
+                          {
+                              "action": "opened",
+                              "issue": {
+                                  "number": 0,
+                                  "title": "[Test Ping] PS5 FW 13.60 / DualSense",
+                                  "html_url": f"{repo_url}/issues",
+                                  "user": {"login": actor},
+                                  "labels": [{"name": "firmware-report"}],
+                                  "body": "Preview ping for the **Firmware Report** Discord embed.",
+                              },
+                          },
+                      ),
+                      "enhancement": (
+                          "issues",
+                          {
+                              "action": "opened",
+                              "issue": {
+                                  "number": 0,
+                                  "title": "[Test Ping] Enhancement Request",
+                                  "html_url": f"{repo_url}/issues",
+                                  "user": {"login": actor},
+                                  "labels": [{"name": "enhancement"}],
+                                  "body": "Preview ping for the **Enhancement Request** Discord embed.",
+                              },
+                          },
+                      ),
+                      "issue-opened": (
+                          "issues",
+                          {
+                              "action": "opened",
+                              "issue": {
+                                  "number": 0,
+                                  "title": "[Test Ping] Issue Opened",
+                                  "html_url": f"{repo_url}/issues",
+                                  "user": {"login": actor},
+                                  "labels": [{"name": "bug"}],
+                                  "body": "Preview ping for the **Issue Opened** Discord embed.",
+                              },
+                          },
+                      ),
+                      "issue-closed": (
+                          "issues",
+                          {
+                              "action": "closed",
+                              "issue": {
+                                  "number": 0,
+                                  "title": "[Test Ping] Issue Closed",
+                                  "html_url": f"{repo_url}/issues",
+                                  "user": {"login": actor},
+                                  "labels": [{"name": "bug"}],
+                                  "body": "",
+                              },
+                          },
+                      ),
+                  }
+                  if test_type not in samples:
+                      print(f"Unknown test_type '{test_type}', skipping.")
+                      return None
+                  ev_kind, ev_data = samples[test_type]
+                  return build_embed(ev_kind, ev_data, repo, actor, test_type)
+
+              return None
+
+          def main() -> int:
+              webhook_url = os.environ.get("DISCORD_WEBHOOK_URL", "").strip()
+              if not webhook_url:
+                  print(
+                      "DISCORD_WEBHOOK_URL secret is not configured. "
+                      "Skipping Discord notification cleanly."
+                  )
+                  return 0
+
+              event_name = os.environ.get("EVENT_NAME", "")
+              event_path = os.environ.get("EVENT_PATH", "")
+              repo = os.environ.get("REPOSITORY", "gotay2423-sys/dualsenseplus")
+              actor = os.environ.get("ACTOR", "manual")
+              test_type = os.environ.get("TEST_TYPE", "release")
+
+              event = {}
+              if event_path and os.path.isfile(event_path):
+                  with open(event_path, "r", encoding="utf-8") as fh:
+                      event = json.load(fh)
+
+              embed = build_embed(event_name, event, repo, actor, test_type)
+              if embed is None:
+                  print(f"Unhandled event '{event_name}', skipping.")
+                  return 0
+
+              payload = json.dumps({"embeds": [embed]}).encode("utf-8")
+              req = urllib.request.Request(
+                  webhook_url,
+                  data=payload,
+                  headers={
+                      "Content-Type": "application/json",
+                      "User-Agent": "DualSensePlus-DiscordTracker/1.0",
+                  },
+                  method="POST",
+              )
+
+              try:
+                  with urllib.request.urlopen(req, timeout=10) as resp:
+                      body_resp = resp.read().decode("utf-8", errors="replace")
+                      if 200 <= resp.status < 300:
+                          print(f"Discord webhook delivered (HTTP {resp.status}).")
+                          return 0
+                      print(f"::error::Discord webhook returned HTTP {resp.status}: {body_resp}")
+                      return 1
+              except urllib.error.HTTPError as exc:
+                  body_err = exc.read().decode("utf-8", errors="replace")
+                  print(f"::error::Discord webhook failed (HTTP {exc.code}): {body_err}")
+                  return 1
+              except urllib.error.URLError as exc:
+                  print(f"::error::Discord webhook connection error: {exc.reason}")
+                  return 1
+
+          sys.exit(main())
+          PY

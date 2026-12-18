@@ -1,7 +1,7 @@
 name: Firmware & Compatibility Report
 description: Report PS5 firmware, controller, or Windows compatibility results for DualSensePlus+
 title: "[Report] PS5 FW / Platform: "
-labels: ["compatibility"]
+labels: ["firmware-report"]
 body:
   - type: input
     id: firmware
