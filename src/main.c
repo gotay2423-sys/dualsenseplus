@@ -1299,7 +1299,7 @@ int main(void)
 
     for (int a = 1; a < argc; a++) {
         if (strcmp(argv[a], "--version") == 0) {
-            printf("%s v1.7 (Windows PC Edition)\n", DSPLUS_NAME);
+            printf("%s %s (Windows PC Edition)\n", DSPLUS_NAME, DSPLUS_VERSION);
             return 0;
         } else if (strcmp(argv[a], "--help") == 0 || strcmp(argv[a], "-h") == 0) {
             printf("Usage: DualSensePlus.exe [--port N] [--lan] [--no-browser] [--data-dir PATH] [--version]\n");
@@ -1396,8 +1396,8 @@ int main(void)
          * only once the server thread owns the port, so the address it prints
          * is already answering. */
         dsplus_notify_send(DSPLUS_NOTIFY_KEY_NONE,
-                           "%s v1.7 Ready\nWeb UI: port %d", DSPLUS_NAME,
-                           (int)DSPLUS_WEBUI_PORT);
+                           "%s %s Ready\nWeb UI: port %d", DSPLUS_NAME,
+                           DSPLUS_VERSION, (int)DSPLUS_WEBUI_PORT);
 #ifdef _WIN32
         if (win_open_browser) {
             char url[64];

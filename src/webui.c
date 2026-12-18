@@ -635,10 +635,10 @@ static size_t build_state_json(char *out, size_t cap)
     size_t len = 0;
 
     len = jadd(out, cap, len,
-               "{\"rev\":%u,\"connected\":%s,\"vid\":%u,\"pid\":%u,"
+               "{\"version\":\"%s\",\"rev\":%u,\"connected\":%s,\"vid\":%u,\"pid\":%u,"
                "\"model\":\"%s\",\"firmware\":\"%s\",\"active\":%d,"
                "\"frames\":%llu,\"hz\":%u,",
-               (unsigned)rev,
+               DSPLUS_VERSION, (unsigned)rev,
                tel.connected ? "true" : "false",
                (unsigned)tel.vid, (unsigned)tel.pid,
                tel.model, tel.firmware, active,
@@ -909,6 +909,857 @@ static void handle_export(dsplus_sock_t fd, const char *query)
     DSPLUS_LOG("webui export slot=%d bytes=%u", slot, (unsigned)len);
 
     respond(fd, 200, "OK", "text/plain; charset=utf-8", g_json, len);
+}
+
+/* ---- v1.8 Diagnostics (GET /api/diagnostics) ----------------------------
+ *
+ * Compact JSON diagnostic snapshot for GitHub firmware & bug reports: version,
+ * platform, vpad mode, per-pad controller identity/polling/Test Lock state,
+ * and the last ~20 log lines from the in-memory ring buffer. Read-only, never
+ * touches USB, /dev/hid, or controller NVS.
+ */
+static void handle_diagnostics(dsplus_sock_t fd)
+{
+    dsplus_telemetry_t pad_tel[DSPLUS_MAX_PADS];
+    int                slots[DSPLUS_MAX_PADS];
+    char               vpad_mode[24];
+    char               logs[DSPLUS_LOG_TAIL_MAX_LINES][DSPLUS_LOG_TAIL_LINE_CAP];
+    char               esc[DSPLUS_LOG_TAIL_LINE_CAP * 2 + 4];
+    int                connected_count = 0;
+
+    dsplus_mutex_lock(&g_state.lock);
+    memcpy(pad_tel, g_state.tel, sizeof(pad_tel));
+    memcpy(slots, g_state.pad_slots, sizeof(slots));
+    snprintf(vpad_mode, sizeof(vpad_mode), "%s",
+             g_state.vpad_mode[0] ? g_state.vpad_mode : "ps5_hid");
+    dsplus_mutex_unlock(&g_state.lock);
+
+    for (int i = 0; i < DSPLUS_MAX_PADS; i++) {
+        if (pad_tel[i].connected)
+            connected_count++;
+    }
+
+    size_t nlogs = dsplus_log_tail(logs, DSPLUS_LOG_TAIL_MAX_LINES);
+    size_t len = 0;
+
+#ifdef _WIN32
+    const char *plat = "pc";
+#else
+    const char *plat = "ps5";
+#endif
+
+    len = jadd(g_json, sizeof(g_json), len,
+               "{\"version\":\"%s\",\"platform\":\"%s\",\"vpad_mode\":\"%s\","
+               "\"connected_pads\":%d,\"pads\":[",
+               DSPLUS_VERSION, plat, vpad_mode, connected_count);
+
+    for (int i = 0; i < DSPLUS_MAX_PADS; i++) {
+        char model_esc[64];
+        char fw_esc[64];
+        json_escape(model_esc, sizeof(model_esc), pad_tel[i].model);
+        json_escape(fw_esc, sizeof(fw_esc), pad_tel[i].firmware);
+        len = jadd(g_json, sizeof(g_json), len,
+                   "%s{\"pad\":%d,\"connected\":%s,\"vid\":\"0x%04X\","
+                   "\"pid\":\"0x%04X\",\"model\":\"%s\",\"firmware\":\"%s\","
+                   "\"hz\":%u,\"test_lock\":%s,\"active_slot\":%d}",
+                   i ? "," : "", i,
+                   pad_tel[i].connected ? "true" : "false",
+                   (unsigned)pad_tel[i].vid, (unsigned)pad_tel[i].pid,
+                   model_esc, fw_esc, (unsigned)pad_tel[i].poll_hz,
+                   pad_tel[i].test_lock ? "true" : "false", slots[i]);
+    }
+
+    len = jadd(g_json, sizeof(g_json), len, "],\"logs\":[");
+    for (size_t i = 0; i < nlogs; i++) {
+        json_escape(esc, sizeof(esc), logs[i]);
+        len = jadd(g_json, sizeof(g_json), len, "%s\"%s\"", i ? "," : "", esc);
+    }
+    len = jadd(g_json, sizeof(g_json), len, "]}");
+
+    respond(fd, 200, "OK", "application/json", g_json, len);
+}
+
+/* ---- v1.8 Shareable Profile JSON Export & Import ------------------------
+ *
+ * GET  /api/profile/export?slot=0..3  -> downloads a single slot as JSON
+ * POST /api/profile/import?slot=0..3  -> strictly validates JSON, clamps, and
+ *                                        saves into the target slot.
+ *
+ * Malformed syntax, wrong types, unknown enums, or out-of-range numbers fail
+ * cleanly with 400 and never modify the stored slot. Never touches NVS/cal.
+ */
+static void handle_profile_export_json(dsplus_sock_t fd, const char *query)
+{
+    dsplus_profile_t p;
+    int slot;
+    char hdr[160];
+
+    if (query_slot(query, &slot) != 0) {
+        dsplus_mutex_lock(&g_state.lock);
+        int view = g_state.view_pad;
+        if (view < 0 || view >= DSPLUS_MAX_PADS)
+            view = 0;
+        slot = g_state.pad_slots[view];
+        dsplus_mutex_unlock(&g_state.lock);
+    }
+    if (slot < 0 || slot >= DSPLUS_PROFILE_SLOTS)
+        slot = 0;
+
+    dsplus_mutex_lock(&g_state.lock);
+    p = g_state.profiles[slot];
+    dsplus_mutex_unlock(&g_state.lock);
+
+    /* Reuse json_profile() (pass slot=0 to omit leading comma, then patch
+     * the slot value or emit the wrapper cleanly). */
+    char name_esc[DSPLUS_PROFILE_NAME_MAX * 2 + 4];
+    json_escape(name_esc, sizeof(name_esc), p.name);
+
+    size_t len = 0;
+    len = jadd(g_json, sizeof(g_json), len,
+               "{\"format\":\"dualsenseplus-profile\",\"version\":1,"
+               "\"slot\":%d,\"name\":\"%s\",",
+               slot, name_esc);
+    len = json_stick(g_json, sizeof(g_json), len, "ls", &p.ls);
+    len = json_stick(g_json, sizeof(g_json), len, "rs", &p.rs);
+    len = jadd(g_json, sizeof(g_json), len,
+               "\"l2\":{\"dz\":%d,\"hair\":%d,\"mode\":\"%s\",\"start\":%d,\"str\":%d},",
+               p.l2.deadzone_pct, p.l2.hair_pct,
+               dsplus_trig_mode_name(p.l2.mode), p.l2.start_zone, p.l2.strength);
+    len = jadd(g_json, sizeof(g_json), len,
+               "\"r2\":{\"dz\":%d,\"hair\":%d,\"mode\":\"%s\",\"start\":%d,\"str\":%d},",
+               p.r2.deadzone_pct, p.r2.hair_pct,
+               dsplus_trig_mode_name(p.r2.mode), p.r2.start_zone, p.r2.strength);
+    len = jadd(g_json, sizeof(g_json), len,
+               "\"led\":{\"r\":%u,\"g\":%u,\"b\":%u},\"remap\":[",
+               (unsigned)p.led_r, (unsigned)p.led_g, (unsigned)p.led_b);
+    for (int i = 0; i < DSPLUS_BTN_COUNT; i++)
+        len = jadd(g_json, sizeof(g_json), len, "%d%s", (int)p.remap[i],
+                   (i + 1 < DSPLUS_BTN_COUNT) ? "," : "");
+    len = jadd(g_json, sizeof(g_json), len, "],\"remap2\":[");
+    for (int i = 0; i < DSPLUS_BTN_COUNT; i++)
+        len = jadd(g_json, sizeof(g_json), len, "%d%s", (int)p.remap2[i],
+                   (i + 1 < DSPLUS_BTN_COUNT) ? "," : "");
+    len = jadd(g_json, sizeof(g_json), len,
+               "],\"turbo\":{\"mask\":%u,\"hz\":%d},"
+               "\"toggle\":{\"mask\":%u},"
+               "\"pass\":{\"touch\":%s,\"imu\":%s}}",
+               (unsigned)p.turbo_mask, p.turbo_hz,
+               (unsigned)p.toggle_mask,
+               p.touch_passthrough ? "true" : "false",
+               p.imu_passthrough ? "true" : "false");
+
+    snprintf(hdr, sizeof(hdr),
+             "Cache-Control: no-store\r\n"
+             "Content-Disposition: attachment; filename=\"dualsenseplus-slot%d.json\"\r\n",
+             slot + 1);
+
+    DSPLUS_LOG("webui json export slot=%d bytes=%u", slot, (unsigned)len);
+    respond_extra(fd, 200, "OK", "application/json", hdr, g_json, len);
+}
+
+typedef struct {
+    const char *p;
+    const char *end;
+    char        err[128];
+} json_cur_t;
+
+static void jcur_err(json_cur_t *c, const char *fmt, ...)
+{
+    if (c->err[0] != '\0')
+        return;
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(c->err, sizeof(c->err), fmt, ap);
+    va_end(ap);
+}
+
+static void jcur_ws(json_cur_t *c)
+{
+    while (c->p < c->end &&
+           (*c->p == ' ' || *c->p == '\t' || *c->p == '\r' || *c->p == '\n'))
+        c->p++;
+}
+
+static bool jcur_expect(json_cur_t *c, char ch)
+{
+    jcur_ws(c);
+    if (c->p >= c->end || *c->p != ch) {
+        jcur_err(c, "expected '%c'", ch);
+        return false;
+    }
+    c->p++;
+    return true;
+}
+
+static bool jcur_string(json_cur_t *c, char *out, size_t cap)
+{
+    jcur_ws(c);
+    if (c->p >= c->end || *c->p != '"') {
+        jcur_err(c, "expected string");
+        return false;
+    }
+    c->p++;
+    size_t o = 0;
+    while (c->p < c->end) {
+        unsigned char ch = (unsigned char)*c->p++;
+        if (ch == '"') {
+            if (out && cap > 0)
+                out[o] = '\0';
+            return true;
+        }
+        if (ch < 0x20) {
+            jcur_err(c, "unescaped control character in string");
+            return false;
+        }
+        if (ch == '\\') {
+            if (c->p >= c->end) {
+                jcur_err(c, "unterminated escape in string");
+                return false;
+            }
+            char esc = *c->p++;
+            switch (esc) {
+            case '"':  ch = '"';  break;
+            case '\\': ch = '\\'; break;
+            case '/':  ch = '/';  break;
+            case 'b':  ch = '\b'; break;
+            case 'f':  ch = '\f'; break;
+            case 'n':  ch = '\n'; break;
+            case 'r':  ch = '\r'; break;
+            case 't':  ch = '\t'; break;
+            case 'u':
+                if (c->end - c->p < 4) {
+                    jcur_err(c, "invalid unicode escape");
+                    return false;
+                }
+                for (int i = 0; i < 4; i++) {
+                    char h = c->p[i];
+                    if (!((h >= '0' && h <= '9') || (h >= 'a' && h <= 'f') ||
+                          (h >= 'A' && h <= 'F'))) {
+                        jcur_err(c, "invalid unicode escape");
+                        return false;
+                    }
+                }
+                c->p += 4;
+                ch = '?';
+                break;
+            default:
+                jcur_err(c, "invalid escape sequence");
+                return false;
+            }
+        }
+        if (out && o + 1 < cap)
+            out[o++] = (char)ch;
+    }
+    jcur_err(c, "unterminated string");
+    return false;
+}
+
+static bool jcur_int(json_cur_t *c, long *val_out)
+{
+    jcur_ws(c);
+    if (c->p >= c->end) {
+        jcur_err(c, "expected integer");
+        return false;
+    }
+    const char *start = c->p;
+    bool neg = false;
+    if (*c->p == '-') {
+        neg = true;
+        c->p++;
+    }
+    if (c->p >= c->end || *c->p < '0' || *c->p > '9') {
+        jcur_err(c, "expected integer");
+        return false;
+    }
+    if (*c->p == '0' && c->p + 1 < c->end && c->p[1] >= '0' && c->p[1] <= '9') {
+        jcur_err(c, "invalid leading zero in number");
+        return false;
+    }
+    long v = 0;
+    while (c->p < c->end && *c->p >= '0' && *c->p <= '9') {
+        int d = *c->p - '0';
+        if (v > 10000000L) {
+            jcur_err(c, "integer out of range");
+            return false;
+        }
+        v = v * 10 + d;
+        c->p++;
+    }
+    if (c->p < c->end && (*c->p == '.' || *c->p == 'e' || *c->p == 'E')) {
+        jcur_err(c, "expected integer, got float");
+        return false;
+    }
+    (void)start;
+    *val_out = neg ? -v : v;
+    return true;
+}
+
+static bool jcur_int_range(json_cur_t *c, const char *field,
+                           long lo, long hi, int *out)
+{
+    long v = 0;
+    if (!jcur_int(c, &v)) {
+        if (c->err[0] == '\0')
+            jcur_err(c, "%s must be an integer", field);
+        return false;
+    }
+    if (v < lo || v > hi) {
+        jcur_err(c, "%s=%ld out of range (%ld..%ld)", field, v, lo, hi);
+        return false;
+    }
+    *out = (int)v;
+    return true;
+}
+
+static bool jcur_bool(json_cur_t *c, bool *out)
+{
+    jcur_ws(c);
+    if (c->end - c->p >= 4 && memcmp(c->p, "true", 4) == 0) {
+        c->p += 4;
+        *out = true;
+        return true;
+    }
+    if (c->end - c->p >= 5 && memcmp(c->p, "false", 5) == 0) {
+        c->p += 5;
+        *out = false;
+        return true;
+    }
+    jcur_err(c, "expected boolean");
+    return false;
+}
+
+static bool jcur_skip(json_cur_t *c, int depth)
+{
+    if (depth > 8) {
+        jcur_err(c, "JSON nesting too deep");
+        return false;
+    }
+    jcur_ws(c);
+    if (c->p >= c->end) {
+        jcur_err(c, "unexpected end of JSON");
+        return false;
+    }
+    char ch = *c->p;
+    if (ch == '"')
+        return jcur_string(c, NULL, 0);
+    if (ch == '{') {
+        c->p++;
+        jcur_ws(c);
+        if (c->p < c->end && *c->p == '}') {
+            c->p++;
+            return true;
+        }
+        for (;;) {
+            if (!jcur_string(c, NULL, 0))
+                return false;
+            if (!jcur_expect(c, ':'))
+                return false;
+            if (!jcur_skip(c, depth + 1))
+                return false;
+            jcur_ws(c);
+            if (c->p < c->end && *c->p == ',') {
+                c->p++;
+                continue;
+            }
+            return jcur_expect(c, '}');
+        }
+    }
+    if (ch == '[') {
+        c->p++;
+        jcur_ws(c);
+        if (c->p < c->end && *c->p == ']') {
+            c->p++;
+            return true;
+        }
+        for (;;) {
+            if (!jcur_skip(c, depth + 1))
+                return false;
+            jcur_ws(c);
+            if (c->p < c->end && *c->p == ',') {
+                c->p++;
+                continue;
+            }
+            return jcur_expect(c, ']');
+        }
+    }
+    if (ch == 't' && c->end - c->p >= 4 && memcmp(c->p, "true", 4) == 0) {
+        c->p += 4;
+        return true;
+    }
+    if (ch == 'f' && c->end - c->p >= 5 && memcmp(c->p, "false", 5) == 0) {
+        c->p += 5;
+        return true;
+    }
+    if (ch == 'n' && c->end - c->p >= 4 && memcmp(c->p, "null", 4) == 0) {
+        c->p += 4;
+        return true;
+    }
+    if (ch == '-' || (ch >= '0' && ch <= '9')) {
+        if (*c->p == '-')
+            c->p++;
+        if (c->p >= c->end || *c->p < '0' || *c->p > '9') {
+            jcur_err(c, "invalid number");
+            return false;
+        }
+        while (c->p < c->end && *c->p >= '0' && *c->p <= '9')
+            c->p++;
+        if (c->p < c->end && *c->p == '.') {
+            c->p++;
+            if (c->p >= c->end || *c->p < '0' || *c->p > '9') {
+                jcur_err(c, "invalid fraction");
+                return false;
+            }
+            while (c->p < c->end && *c->p >= '0' && *c->p <= '9')
+                c->p++;
+        }
+        if (c->p < c->end && (*c->p == 'e' || *c->p == 'E')) {
+            c->p++;
+            if (c->p < c->end && (*c->p == '+' || *c->p == '-'))
+                c->p++;
+            if (c->p >= c->end || *c->p < '0' || *c->p > '9') {
+                jcur_err(c, "invalid exponent");
+                return false;
+            }
+            while (c->p < c->end && *c->p >= '0' && *c->p <= '9')
+                c->p++;
+        }
+        return true;
+    }
+    jcur_err(c, "unexpected token");
+    return false;
+}
+
+static bool parse_curve_enum(const char *s, dsplus_curve_t *out)
+{
+    for (int i = 0; i < DSPLUS_CURVE_COUNT; i++) {
+        if (strcasecmp(s, dsplus_curve_name((dsplus_curve_t)i)) == 0) {
+            *out = (dsplus_curve_t)i;
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool parse_trig_enum(const char *s, dsplus_trig_mode_t *out)
+{
+    for (int i = 0; i < DSPLUS_TRIG_MODE_COUNT; i++) {
+        if (strcasecmp(s, dsplus_trig_mode_name((dsplus_trig_mode_t)i)) == 0) {
+            *out = (dsplus_trig_mode_t)i;
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool parse_json_stick(json_cur_t *c, const char *prefix,
+                             dsplus_stick_cfg_t *s)
+{
+    if (!jcur_expect(c, '{'))
+        return false;
+    jcur_ws(c);
+    if (c->p < c->end && *c->p == '}') {
+        c->p++;
+        return true;
+    }
+    for (;;) {
+        char k[32];
+        if (!jcur_string(c, k, sizeof(k)))
+            return false;
+        if (!jcur_expect(c, ':'))
+            return false;
+        if (strcmp(k, "dz") == 0) {
+            if (!jcur_int_range(c, prefix, 0, 40, &s->deadzone_pct))
+                return false;
+        } else if (strcmp(k, "outer") == 0) {
+            if (!jcur_int_range(c, "outer", 0, 20, &s->outer_pct))
+                return false;
+        } else if (strcmp(k, "cx") == 0) {
+            if (!jcur_int_range(c, "cx", -20, 20, &s->center_x))
+                return false;
+        } else if (strcmp(k, "cy") == 0) {
+            if (!jcur_int_range(c, "cy", -20, 20, &s->center_y))
+                return false;
+        } else if (strcmp(k, "auto") == 0) {
+            if (!jcur_bool(c, &s->auto_drift))
+                return false;
+        } else if (strcmp(k, "curve") == 0) {
+            char val[24];
+            if (!jcur_string(c, val, sizeof(val)))
+                return false;
+            if (!parse_curve_enum(val, &s->curve)) {
+                jcur_err(c, "invalid %s.curve '%s'", prefix, val);
+                return false;
+            }
+        } else if (strcmp(k, "adj") == 0) {
+            if (!jcur_int_range(c, "adj", -5, 5, &s->curve_adj))
+                return false;
+        } else if (strcmp(k, "adz") == 0) {
+            if (!jcur_int_range(c, "adz", 0, 30, &s->anti_dz))
+                return false;
+        } else if (strcmp(k, "inv") == 0) {
+            if (!jcur_bool(c, &s->invert_y))
+                return false;
+        } else {
+            if (!jcur_skip(c, 1))
+                return false;
+        }
+        jcur_ws(c);
+        if (c->p < c->end && *c->p == ',') {
+            c->p++;
+            continue;
+        }
+        return jcur_expect(c, '}');
+    }
+}
+
+static bool parse_json_trigger(json_cur_t *c, const char *prefix,
+                               dsplus_trigger_cfg_t *t)
+{
+    if (!jcur_expect(c, '{'))
+        return false;
+    jcur_ws(c);
+    if (c->p < c->end && *c->p == '}') {
+        c->p++;
+        return true;
+    }
+    for (;;) {
+        char k[32];
+        if (!jcur_string(c, k, sizeof(k)))
+            return false;
+        if (!jcur_expect(c, ':'))
+            return false;
+        if (strcmp(k, "dz") == 0) {
+            if (!jcur_int_range(c, "trigger.dz", 0, 50, &t->deadzone_pct))
+                return false;
+        } else if (strcmp(k, "hair") == 0) {
+            if (!jcur_int_range(c, "trigger.hair", 5, 100, &t->hair_pct))
+                return false;
+        } else if (strcmp(k, "mode") == 0) {
+            char val[24];
+            if (!jcur_string(c, val, sizeof(val)))
+                return false;
+            if (!parse_trig_enum(val, &t->mode)) {
+                jcur_err(c, "invalid %s.mode '%s'", prefix, val);
+                return false;
+            }
+        } else if (strcmp(k, "start") == 0) {
+            if (!jcur_int_range(c, "trigger.start", 0, 9, &t->start_zone))
+                return false;
+        } else if (strcmp(k, "str") == 0) {
+            if (!jcur_int_range(c, "trigger.str", 1, 8, &t->strength))
+                return false;
+        } else {
+            if (!jcur_skip(c, 1))
+                return false;
+        }
+        jcur_ws(c);
+        if (c->p < c->end && *c->p == ',') {
+            c->p++;
+            continue;
+        }
+        return jcur_expect(c, '}');
+    }
+}
+
+static bool parse_json_remap(json_cur_t *c, const char *field, int8_t dst[DSPLUS_BTN_COUNT])
+{
+    if (!jcur_expect(c, '['))
+        return false;
+    for (int i = 0; i < DSPLUS_BTN_COUNT; i++) {
+        int v = -1;
+        if (!jcur_int_range(c, field, -1, DSPLUS_BTN_STANDARD_COUNT - 1, &v))
+            return false;
+        dst[i] = (int8_t)v;
+        jcur_ws(c);
+        if (i + 1 < DSPLUS_BTN_COUNT) {
+            if (!jcur_expect(c, ',')) {
+                jcur_err(c, "%s must have %d entries", field, DSPLUS_BTN_COUNT);
+                return false;
+            }
+        }
+    }
+    if (!jcur_expect(c, ']')) {
+        jcur_err(c, "%s must have %d entries", field, DSPLUS_BTN_COUNT);
+        return false;
+    }
+    return true;
+}
+
+static bool parse_profile_json(const char *body, int blen,
+                               dsplus_profile_t *p, char *err_out, size_t err_cap)
+{
+    json_cur_t c;
+    memset(&c, 0, sizeof(c));
+    c.p = body;
+    c.end = body + blen;
+
+    int fields_seen = 0;
+
+    if (!jcur_expect(&c, '{'))
+        goto fail;
+
+    jcur_ws(&c);
+    if (c.p < c.end && *c.p == '}') {
+        jcur_err(&c, "empty profile JSON");
+        goto fail;
+    }
+
+    for (;;) {
+        char k[32];
+        if (!jcur_string(&c, k, sizeof(k)))
+            goto fail;
+        if (!jcur_expect(&c, ':'))
+            goto fail;
+
+        if (strcmp(k, "name") == 0) {
+            char name[DSPLUS_PROFILE_NAME_MAX];
+            if (!jcur_string(&c, name, sizeof(name)))
+                goto fail;
+            for (size_t i = 0; name[i]; i++) {
+                if ((unsigned char)name[i] < 0x20 || name[i] == 0x7F)
+                    name[i] = ' ';
+            }
+            snprintf(p->name, sizeof(p->name), "%s", name);
+            fields_seen++;
+        } else if (strcmp(k, "ls") == 0) {
+            if (!parse_json_stick(&c, "ls", &p->ls))
+                goto fail;
+            fields_seen++;
+        } else if (strcmp(k, "rs") == 0) {
+            if (!parse_json_stick(&c, "rs", &p->rs))
+                goto fail;
+            fields_seen++;
+        } else if (strcmp(k, "l2") == 0) {
+            if (!parse_json_trigger(&c, "l2", &p->l2))
+                goto fail;
+            fields_seen++;
+        } else if (strcmp(k, "r2") == 0) {
+            if (!parse_json_trigger(&c, "r2", &p->r2))
+                goto fail;
+            fields_seen++;
+        } else if (strcmp(k, "led") == 0) {
+            if (!jcur_expect(&c, '{'))
+                goto fail;
+            jcur_ws(&c);
+            if (c.p < c.end && *c.p == '}') {
+                c.p++;
+            } else {
+                for (;;) {
+                    char lk[16];
+                    if (!jcur_string(&c, lk, sizeof(lk)))
+                        goto fail;
+                    if (!jcur_expect(&c, ':'))
+                        goto fail;
+                    int v = 0;
+                    if (strcmp(lk, "r") == 0) {
+                        if (!jcur_int_range(&c, "led.r", 0, 255, &v)) goto fail;
+                        p->led_r = (uint8_t)v;
+                    } else if (strcmp(lk, "g") == 0) {
+                        if (!jcur_int_range(&c, "led.g", 0, 255, &v)) goto fail;
+                        p->led_g = (uint8_t)v;
+                    } else if (strcmp(lk, "b") == 0) {
+                        if (!jcur_int_range(&c, "led.b", 0, 255, &v)) goto fail;
+                        p->led_b = (uint8_t)v;
+                    } else {
+                        if (!jcur_skip(&c, 1)) goto fail;
+                    }
+                    jcur_ws(&c);
+                    if (c.p < c.end && *c.p == ',') { c.p++; continue; }
+                    if (!jcur_expect(&c, '}')) goto fail;
+                    break;
+                }
+            }
+            fields_seen++;
+        } else if (strcmp(k, "remap") == 0) {
+            if (!parse_json_remap(&c, "remap", p->remap))
+                goto fail;
+            fields_seen++;
+        } else if (strcmp(k, "remap2") == 0) {
+            if (!parse_json_remap(&c, "remap2", p->remap2))
+                goto fail;
+            fields_seen++;
+        } else if (strcmp(k, "turbo") == 0) {
+            if (!jcur_expect(&c, '{'))
+                goto fail;
+            jcur_ws(&c);
+            if (c.p < c.end && *c.p == '}') {
+                c.p++;
+            } else {
+                for (;;) {
+                    char tk[16];
+                    if (!jcur_string(&c, tk, sizeof(tk)))
+                        goto fail;
+                    if (!jcur_expect(&c, ':'))
+                        goto fail;
+                    int v = 0;
+                    if (strcmp(tk, "mask") == 0) {
+                        if (!jcur_int_range(&c, "turbo.mask", 0, 0x3FFF, &v)) goto fail;
+                        p->turbo_mask = (uint16_t)v;
+                    } else if (strcmp(tk, "hz") == 0) {
+                        if (!jcur_int_range(&c, "turbo.hz", 2, 25, &v)) goto fail;
+                        p->turbo_hz = v;
+                    } else {
+                        if (!jcur_skip(&c, 1)) goto fail;
+                    }
+                    jcur_ws(&c);
+                    if (c.p < c.end && *c.p == ',') { c.p++; continue; }
+                    if (!jcur_expect(&c, '}')) goto fail;
+                    break;
+                }
+            }
+            fields_seen++;
+        } else if (strcmp(k, "toggle") == 0) {
+            if (!jcur_expect(&c, '{'))
+                goto fail;
+            jcur_ws(&c);
+            if (c.p < c.end && *c.p == '}') {
+                c.p++;
+            } else {
+                for (;;) {
+                    char gk[16];
+                    if (!jcur_string(&c, gk, sizeof(gk)))
+                        goto fail;
+                    if (!jcur_expect(&c, ':'))
+                        goto fail;
+                    int v = 0;
+                    if (strcmp(gk, "mask") == 0) {
+                        if (!jcur_int_range(&c, "toggle.mask", 0, 0x3FFF, &v)) goto fail;
+                        p->toggle_mask = (uint16_t)v;
+                    } else {
+                        if (!jcur_skip(&c, 1)) goto fail;
+                    }
+                    jcur_ws(&c);
+                    if (c.p < c.end && *c.p == ',') { c.p++; continue; }
+                    if (!jcur_expect(&c, '}')) goto fail;
+                    break;
+                }
+            }
+            fields_seen++;
+        } else if (strcmp(k, "pass") == 0) {
+            if (!jcur_expect(&c, '{'))
+                goto fail;
+            jcur_ws(&c);
+            if (c.p < c.end && *c.p == '}') {
+                c.p++;
+            } else {
+                for (;;) {
+                    char pk[16];
+                    if (!jcur_string(&c, pk, sizeof(pk)))
+                        goto fail;
+                    if (!jcur_expect(&c, ':'))
+                        goto fail;
+                    if (strcmp(pk, "touch") == 0) {
+                        if (!jcur_bool(&c, &p->touch_passthrough)) goto fail;
+                    } else if (strcmp(pk, "imu") == 0) {
+                        if (!jcur_bool(&c, &p->imu_passthrough)) goto fail;
+                    } else {
+                        if (!jcur_skip(&c, 1)) goto fail;
+                    }
+                    jcur_ws(&c);
+                    if (c.p < c.end && *c.p == ',') { c.p++; continue; }
+                    if (!jcur_expect(&c, '}')) goto fail;
+                    break;
+                }
+            }
+            fields_seen++;
+        } else {
+            if (!jcur_skip(&c, 1))
+                goto fail;
+        }
+
+        jcur_ws(&c);
+        if (c.p < c.end && *c.p == ',') {
+            c.p++;
+            continue;
+        }
+        if (!jcur_expect(&c, '}'))
+            goto fail;
+        break;
+    }
+
+    jcur_ws(&c);
+    if (c.p != c.end) {
+        jcur_err(&c, "trailing characters after JSON object");
+        goto fail;
+    }
+    if (fields_seen == 0) {
+        jcur_err(&c, "no profile fields found in JSON");
+        goto fail;
+    }
+    return true;
+
+fail:
+    snprintf(err_out, err_cap, "%s", c.err[0] ? c.err : "invalid JSON");
+    return false;
+}
+
+static void handle_profile_import_json(dsplus_sock_t fd, int blen,
+                                       const char *query,
+                                       const dsplus_req_ctx_t *ctx)
+{
+    int slot;
+    char err[128];
+    char err_esc[260];
+    char name_esc[DSPLUS_PROFILE_NAME_MAX * 2 + 4];
+    dsplus_profile_t p;
+
+    if (query_slot(query, &slot) != 0) {
+        dsplus_mutex_lock(&g_state.lock);
+        int view = g_state.view_pad;
+        if (view < 0 || view >= DSPLUS_MAX_PADS)
+            view = 0;
+        slot = g_state.pad_slots[view];
+        dsplus_mutex_unlock(&g_state.lock);
+    }
+    if (slot < 0 || slot >= DSPLUS_PROFILE_SLOTS) {
+        log_400(ctx, "slot must be 0..3");
+        respond_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"slot must be 0..3\"}");
+        return;
+    }
+
+    if (blen <= 0) {
+        log_400(ctx, "empty JSON body");
+        respond_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"empty JSON body\"}");
+        return;
+    }
+
+    /* Start from built-in defaults for this slot so omitted optional keys
+     * always remain valid, and never mutate live state until validation
+     * and disk persistence succeed. */
+    dsplus_profile_defaults(slot, &p);
+
+    if (!parse_profile_json(g_body, blen, &p, err, sizeof(err))) {
+        log_400(ctx, err);
+        json_escape(err_esc, sizeof(err_esc), err);
+        snprintf(g_json, sizeof(g_json), "{\"ok\":false,\"error\":\"%s\"}", err_esc);
+        respond_json(fd, 400, "Bad Request", g_json);
+        return;
+    }
+
+    if (dsplus_profile_save(slot, &p) != 0) {
+        respond_json(fd, 500, "Internal Server Error",
+                     "{\"ok\":false,\"error\":\"cannot write profile file\"}");
+        return;
+    }
+
+    /* Reload through dsplus_profile_load() for defense-in-depth clamping. */
+    dsplus_profile_load(slot, &p);
+
+    dsplus_mutex_lock(&g_state.lock);
+    g_state.profiles[slot] = p;
+    for (int pad = 0; pad < DSPLUS_MAX_PADS; pad++) {
+        if (g_state.pad_slots[pad] == slot)
+            g_state.pending_apply_mask |= (1u << pad);
+    }
+    g_state.rev++;
+    dsplus_mutex_unlock(&g_state.lock);
+
+    DSPLUS_LOG("webui json import slot=%d name=%s", slot, p.name);
+
+    json_escape(name_esc, sizeof(name_esc), p.name);
+    snprintf(g_json, sizeof(g_json), "{\"ok\":true,\"slot\":%d,\"name\":\"%s\"}",
+             slot, name_esc);
+    respond_json(fd, 200, "OK", g_json);
 }
 
 /* ---- v1.6 settings persistence (slot_haptic in settings.cfg) ------------ */
@@ -2098,6 +2949,21 @@ static void handle_client(dsplus_sock_t fd)
 
     if (is_get && strcmp(target, "/api/export") == 0) {
         handle_export(fd, qs);
+        return;
+    }
+
+    if (is_get && strcmp(target, "/api/diagnostics") == 0) {
+        handle_diagnostics(fd);
+        return;
+    }
+
+    if (is_get && strcmp(target, "/api/profile/export") == 0) {
+        handle_profile_export_json(fd, qs);
+        return;
+    }
+
+    if (is_post && strcmp(target, "/api/profile/import") == 0) {
+        handle_profile_import_json(fd, have, qs, &ctx);
         return;
     }
 

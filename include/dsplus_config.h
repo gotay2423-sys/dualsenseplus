@@ -22,6 +22,7 @@
 /* ---- Identity (do not vary: the log prefix is how the PS5 side is grepped) */
 
 #define DSPLUS_NAME         "DualSensePlus+"
+#define DSPLUS_VERSION      "1.8.0"
 #define DSPLUS_LOG_PREFIX   "[DualSensePlus+]"
 #define DSPLUS_SLUG         "dualsenseplus"
 #define DSPLUS_BINARY       "out/dualsenseplus.elf"
@@ -113,9 +114,13 @@
  * (line buffered, so a payload listener that keeps reading the socket streams
  * it live), and /data/dualsenseplus/dsplus.log for retrieval over FTP.
  */
+#define DSPLUS_LOG_TAIL_MAX_LINES 20
+#define DSPLUS_LOG_TAIL_LINE_CAP  220
+
 void dsplus_log_open(void);
 void dsplus_log_close(void);
 void dsplus_log_emit(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+size_t dsplus_log_tail(char out[][DSPLUS_LOG_TAIL_LINE_CAP], size_t max_lines);
 
 #define DSPLUS_LOG(fmt, ...) dsplus_log_emit(fmt, ##__VA_ARGS__)
 

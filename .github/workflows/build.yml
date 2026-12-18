@@ -1,0 +1,159 @@
+name: Build & Smoke Test
+
+on:
+  push:
+    branches:
+      - main
+      - "feat/*"
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  guardrails:
+    name: Guardrails & Syntax Checks
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify 0x82 calibration gating
+        shell: bash
+        run: |
+          set -euo pipefail
+          allowed='^(src/ds5_hid\.c|include/ds5_hid\.h|include/dsplus_config\.h|include/webui_html\.h|src/usb_ugen\.c|src/usb_winhid\.c)$'
+          matches=$(grep -rl '0x82' src/*.c include/*.h || true)
+          for f in $matches; do
+            if ! [[ "$f" =~ $allowed ]]; then
+              echo "::error::Unexpected 0x82 reference in $f"
+              exit 1
+            fi
+          done
+          echo "0x82 guardrail verified across:"
+          echo "$matches"
+
+      - name: Check embedded Web UI JS syntax
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import re, pathlib
+          src = pathlib.Path("include/webui_html.h").read_text(encoding="utf-8")
+          parts = re.findall(r'"((?:[^"\\]|\\.)*)"', src)
+          html = "".join(bytes(p, "utf-8").decode("unicode_escape") for p in parts)
+          m = re.search(r"<script>(.*)</script>", html, re.S)
+          assert m, "No <script> block found in include/webui_html.h"
+          pathlib.Path("/tmp/webui_check.js").write_text(m.group(1), encoding="utf-8")
+          print(f"Extracted {len(m.group(1))} bytes of embedded JS")
+          PY
+          node --check /tmp/webui_check.js
+
+      - name: Check Python helper syntax
+        shell: bash
+        run: python3 -m py_compile send_payload.py
+
+  windows-build:
+    name: Windows Build & Live Smoke Test
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Compile DualSensePlus.exe
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path out | Out-Null
+          clang -O2 -Wall -Wextra -Wno-unused-parameter `
+            -D_CRT_SECURE_NO_WARNINGS -D_CRT_NONSTDC_NO_DEPRECATE `
+            -I include -o out/DualSensePlus.exe `
+            src/main.c src/dsplus_log.c src/dsplus_notify.c `
+            src/usb_winhid.c src/ds5_hid.c src/profile.c `
+            src/transform.c src/vpad_win.c src/webui.c `
+            -lws2_32 -lhid -lsetupapi -lshell32 -lwinmm -luser32
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Get-Item out/DualSensePlus.exe | Select-Object Name, Length
+
+      - name: Run headless smoke test
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $ver = & .\out\DualSensePlus.exe --version
+          Write-Host "Version: $ver"
+          if (-not $ver) { throw "--version returned empty output" }
+
+          $proc = Start-Process -FilePath ".\out\DualSensePlus.exe" `
+            -ArgumentList "--port","18899","--no-browser" -PassThru -NoNewWindow
+          Start-Sleep -Seconds 1
+
+          try {
+            $r1 = Invoke-WebRequest -Uri "http://127.0.0.1:18899/api/state" -TimeoutSec 5
+            if ($r1.StatusCode -ne 200) { throw "/api/state failed" }
+            Write-Host "GET /api/state -> $($r1.StatusCode)"
+
+            $r2 = Invoke-WebRequest -Uri "http://127.0.0.1:18899/api/testlock" -Method POST -Body "on=1" -TimeoutSec 5
+            if ($r2.StatusCode -ne 200) { throw "/api/testlock failed" }
+            Write-Host "POST /api/testlock -> $($r2.StatusCode) $($r2.Content)"
+
+            $r3 = Invoke-WebRequest -Uri "http://127.0.0.1:18899/api/live" -TimeoutSec 5
+            if ($r3.StatusCode -ne 200) { throw "/api/live failed" }
+            Write-Host "GET /api/live -> $($r3.StatusCode)"
+
+            $rDiag = Invoke-WebRequest -Uri "http://127.0.0.1:18899/api/diagnostics" -TimeoutSec 5
+            if ($rDiag.StatusCode -ne 200) { throw "/api/diagnostics failed" }
+            $diag = $rDiag.Content | ConvertFrom-Json
+            if (-not $diag.version -or $diag.platform -ne "pc") { throw "Invalid diagnostics payload" }
+            Write-Host "GET /api/diagnostics -> $($rDiag.StatusCode) (version=$($diag.version), logs=$($diag.logs.Count))"
+
+            $rExp = Invoke-WebRequest -Uri "http://127.0.0.1:18899/api/profile/export?slot=0" -TimeoutSec 5
+            if ($rExp.StatusCode -ne 200) { throw "/api/profile/export failed" }
+            Write-Host "GET /api/profile/export -> $($rExp.StatusCode)"
+
+            $rImpOk = Invoke-WebRequest -Uri "http://127.0.0.1:18899/api/profile/import?slot=0" -Method POST -Body $rExp.Content -ContentType "application/json" -TimeoutSec 5
+            if ($rImpOk.StatusCode -ne 200) { throw "Valid /api/profile/import failed" }
+            Write-Host "POST /api/profile/import (valid) -> $($rImpOk.StatusCode) $($rImpOk.Content)"
+
+            $badStatus = 0
+            try {
+              Invoke-WebRequest -Uri "http://127.0.0.1:18899/api/profile/import?slot=0" -Method POST -Body '{"ls":{"dz":999}}' -ContentType "application/json" -TimeoutSec 5 | Out-Null
+            } catch {
+              $badStatus = [int]$_.Exception.Response.StatusCode
+            }
+            if ($badStatus -ne 400) { throw "Expected 400 for out-of-range JSON import, got $badStatus" }
+            Write-Host "POST /api/profile/import (out-of-range) -> $badStatus (rejected as expected)"
+
+            $r4 = Invoke-WebRequest -Uri "http://127.0.0.1:18899/manifest.json" -TimeoutSec 5
+            if ($r4.StatusCode -ne 200) { throw "/manifest.json failed" }
+            Write-Host "GET /manifest.json -> $($r4.StatusCode)"
+
+            $r5 = Invoke-WebRequest -Uri "http://127.0.0.1:18899/apple-touch-icon.png" -TimeoutSec 5
+            if ($r5.StatusCode -ne 200) { throw "/apple-touch-icon.png failed" }
+            Write-Host "GET /apple-touch-icon.png -> $($r5.StatusCode)"
+
+            $r6 = Invoke-WebRequest -Uri "http://127.0.0.1:18899/api/shutdown" -Method POST -TimeoutSec 5
+            if ($r6.StatusCode -ne 200) { throw "/api/shutdown failed" }
+            Write-Host "POST /api/shutdown -> $($r6.StatusCode)"
+          } finally {
+            Start-Sleep -Milliseconds 800
+            if (-not $proc.HasExited) {
+              Stop-Process -Id $proc.Id -Force
+              throw "Process did not exit cleanly after /api/shutdown"
+            }
+            if ($proc.ExitCode -ne 0) {
+              throw "Process exited with non-zero code $($proc.ExitCode)"
+            }
+            Write-Host "Process exited cleanly (code 0)"
+          }
+
+      - name: Generate SHA-256 checksum
+        shell: pwsh
+        run: |
+          $hash = (Get-FileHash -Path "out/DualSensePlus.exe" -Algorithm SHA256).Hash.ToLower()
+          "$hash  DualSensePlus.exe`n" | Set-Content -Path "out/SHA256SUMS.txt" -NoNewline -Encoding utf8
+          Get-Content "out/SHA256SUMS.txt"
+
+      - name: Upload Windows build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: DualSensePlus-windows
+          path: |
+            out/DualSensePlus.exe
+            out/SHA256SUMS.txt

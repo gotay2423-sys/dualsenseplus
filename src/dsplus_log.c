@@ -38,6 +38,56 @@
 static int           g_log_fd = -1;
 static unsigned long g_log_bytes;
 
+/* In-memory ring buffer of the most recent log lines for GET /api/diagnostics.
+ * Protected by its own mutex so any thread can log while the HTTP thread reads
+ * the tail safely. */
+static dsplus_mutex_t g_ring_lock;
+static bool           g_ring_lock_ready;
+static char           g_ring[DSPLUS_LOG_TAIL_MAX_LINES][DSPLUS_LOG_TAIL_LINE_CAP];
+static size_t         g_ring_head;
+static size_t         g_ring_count;
+
+static void ring_push(const char *line, size_t len)
+{
+    if (!g_ring_lock_ready)
+        return;
+
+    while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r'))
+        len--;
+    if (len >= DSPLUS_LOG_TAIL_LINE_CAP)
+        len = DSPLUS_LOG_TAIL_LINE_CAP - 1;
+
+    dsplus_mutex_lock(&g_ring_lock);
+    memcpy(g_ring[g_ring_head], line, len);
+    g_ring[g_ring_head][len] = '\0';
+    g_ring_head = (g_ring_head + 1) % DSPLUS_LOG_TAIL_MAX_LINES;
+    if (g_ring_count < DSPLUS_LOG_TAIL_MAX_LINES)
+        g_ring_count++;
+    dsplus_mutex_unlock(&g_ring_lock);
+}
+
+size_t dsplus_log_tail(char out[][DSPLUS_LOG_TAIL_LINE_CAP], size_t max_lines)
+{
+    if (!out || max_lines == 0 || !g_ring_lock_ready)
+        return 0;
+
+    dsplus_mutex_lock(&g_ring_lock);
+    size_t n = g_ring_count;
+    if (n > max_lines)
+        n = max_lines;
+
+    /* Oldest line in the slice we want to return. */
+    size_t start = (g_ring_head + DSPLUS_LOG_TAIL_MAX_LINES - n) %
+                   DSPLUS_LOG_TAIL_MAX_LINES;
+    for (size_t i = 0; i < n; i++) {
+        size_t idx = (start + i) % DSPLUS_LOG_TAIL_MAX_LINES;
+        memcpy(out[i], g_ring[idx], DSPLUS_LOG_TAIL_LINE_CAP);
+    }
+    dsplus_mutex_unlock(&g_ring_lock);
+
+    return n;
+}
+
 /* Written into the file as its very last line, then echoed to the two
  * remaining destinations. Kept at file scope so the cap check can reserve
  * room for it and the file never grows past LOG_FILE_CAP. */
@@ -111,6 +161,13 @@ void dsplus_log_open(void)
 #endif
 
     make_data_dir();
+
+    if (!g_ring_lock_ready) {
+        dsplus_mutex_init(&g_ring_lock);
+        g_ring_head = 0;
+        g_ring_count = 0;
+        g_ring_lock_ready = true;
+    }
 
     /* O_TRUNC: a fresh launch starts a fresh log, so the file always
      * describes the currently running instance. */
@@ -196,4 +253,5 @@ void dsplus_log_emit(const char *fmt, ...)
     fflush(stdout);
 
     log_file_write(line, len);
+    ring_push(line, len);
 }

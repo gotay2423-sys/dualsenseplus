@@ -6,12 +6,34 @@ A single C payload for **PS5** (verified on firmware **13.60**) and native **Win
 them in userspace, and plays them back through two persistent `/dev/hid`
 virtual pads (or ViGEm/Workbench on Windows) with no game involvement.
 
-## Quick Start
+## How to Use
 
-- **PS5:** Send `dualsenseplus.elf` via your payload loader or add it directly in nexHEN on the console, then open `http://127.0.0.1:8899` or `http://<PS5_IP>:8899`.
-- **Windows PC:** Run `DualSensePlus.exe` (or `DualSensePlus.exe --lan` to tune from an iPhone via Safari → Add to Home Screen).
-- **Key Controls:** Hold `CREATE + OPTIONS` for 800 ms to toggle **Test Lock** (mutes virtual pad output while keeping live telemetry active, with a 15 s idle auto-unlock). Starting a Circularity test on PS5 enables Test Lock automatically. Hold `L3 + R3` for 1 s to cycle profile slots.
-- **Quick Notes:** USB-first (connect controllers via USB). Hardware `0x82` NVS stick calibration is explicitly gated behind a confirmation prompt—only use it if you intend to write calibration data to the controller. Unsigned Windows `.exe` builds may trigger a Windows SmartScreen prompt; click **More info → Run anyway** if you built or downloaded it from the official release.
+### 1. Getting Started (PS5 & Windows)
+- **PS5:** Connect a DualSense or DualSense Edge controller over USB. Send `dualsenseplus.elf` via your payload loader or add it directly in nexHEN on the console, then open `http://127.0.0.1:8899` (on the console) or `http://<PS5_IP>:8899` (from a phone or PC on the same network).
+- **Windows PC:** Plug in your controller over USB and run `DualSensePlus.exe` (your default browser opens automatically). Pass `--lan` (`DualSensePlus.exe --lan`) to tune from an iPhone via Safari → **Add to Home Screen** for standalone PWA mode.
+  - *Windows SmartScreen:* Unsigned `.exe` builds may trigger a SmartScreen warning; click **More info → Run anyway** if you built or downloaded the official release.
+  - *Output Mode:* If `ViGEmClient.dll` is present, Windows runs in **ViGEm X360** virtual-pad mode; otherwise it runs in **Workbench** mode (full live telemetry, tuning, and testing without a virtual driver).
+
+### 2. Navigating the Web UI & Test Lock
+- On PS5, **TV Mode** enables clean cursor editing without double-firing inputs against console menus.
+- Hold **`CREATE + OPTIONS`** for **800 ms** (or toggle **Test Lock** in the Web UI) to mute virtual pad output while keeping live telemetry and tuning active. Test Lock automatically unlocks after **15 s** of controller inactivity and activates automatically during PS5 circularity sweeps.
+- Hold **`L3 + R3`** for **1 s** (or use **Fn + face button** on DualSense Edge) to switch profile slots directly from the controller.
+
+### 3. Live Telemetry & Circularity Testing
+- Watch real-time left/right stick coordinates, raw vs. transformed vectors, L2/R2 trigger gauges, touchpad contacts, IMU gyro/accel, button states, and live USB polling rate (`Hz`) in the **Live Monitor**.
+- Click **Test Circularity**, then rotate both sticks slowly around the outer rim to populate all 72 sectors. Toggle **Raw** (hardware) vs. **Output** (after tuning) and read the **Avg Error** percentage directly under each stick.
+
+### 4. Tuning & Profiles (Slots 1–4 + JSON Export/Import)
+- Switch between the **4 persistent profile slots** at the top of the page. Tune stick deadzones, outer clamp, anti-deadzone floor, center trim, Y invert, and response curves; configure trigger deadzones, hair-triggers, and hardware adaptive effects; set lightbar colors; and map buttons, chords, turbo, or hold-toggles. Click **Apply & Save** to persist changes.
+- Use **Export JSON** next to the slot tabs to download the active slot (e.g., `dualsenseplus-slot1.json`) and **Import JSON** to load a shared preset into the active slot. Every imported field is strictly validated and range-checked on the server before saving.
+
+### 5. Hardware Stick Calibration (`0x82` — Advanced)
+- Open the **Calibration** tab to run a guided hardware center or range calibration on a standard **DualSense (`054C:0CE6`)** when a stick has physical drift or off-center rest.
+- Start with **Temporary RAM test** (safe—reverts on unplug). **Permanent NVS flash write** is strictly gated behind an explicit UI checkbox and confirmation prompt and automatically re-locks NVS on finish, so nothing flashes accidentally.
+
+### 6. Diagnostics & Compatibility Reporting
+- Click **Copy Diagnostics** in the Web UI footer to copy a clean Markdown summary (version, platform, vpad mode, detected controllers, polling rate, Test Lock state, and recent log lines) with an automatic selectable text fallback if the PS5 browser blocks clipboard access.
+- Paste that block directly into the GitHub **Firmware & Compatibility Report** issue form to report results or bugs.
 
 ## Firmware Compatibility
 
@@ -244,6 +266,7 @@ rate line is measured, not assumed.
 | Live UI telemetry & presets (v1.5) | two-tone PS5 DualSense SVG with live RGB lightbar & player LEDs, clickable Button Inspector (jumps straight to Buttons remap row), 6-chip Live Input Tape, real per-pad USB polling rate (`"hz"` in `/api/live` & `/api/state`) + client UI latency pill, 4 unsaved Quick Presets (`Stock`, `FPS Crisp`, `Anti-Drift`, `Hair-Trigger`), and mobile `Both \| Sticks \| Pad` switcher |
 | TV Mode, PWA, Bundle & Haptics (v1.6) | PS5 TV Controller Navigation Mode (auto-enabled on `PlayStation 5` UA + manual toggle, Keyboard + HTML5 Gamepad API, focus ring, bottom legend bar), iPhone standalone PWA (`/manifest.json`, embedded 180x180 PNG at `/apple-touch-icon.png`), all-4-slots bundle backup/restore (`GET/POST /api/bundle`), and 90 ms slot-switch haptic pulse (`POST /api/haptic`, persisted as `slot_haptic` in `settings.cfg`) |
 | Test Lock & Windows PC Edition (v1.7) | per-pad hardware Test Lock (`CREATE+OPTIONS` 800 ms raw hold or `POST /api/testlock`, submits neutral frames while streaming live telemetry, 15 s idle auto-unlock, auto-locks during PS5 Circularity, keeps PS5 browser Gamepad Nav OFF by default so native cursor editing never double-fires); native Windows PC build (`make win` -> `out/DualSensePlus.exe`) sharing 100% of `ds5_hid.c`/`transform.c`/`profile.c`/`webui.c`/`webui_html.h`, with native Win32 HID (`src/usb_winhid.c`) and runtime `ViGEmClient.dll` X360 output / Workbench fallback (`src/vpad_win.c`) |
+| Diagnostics, Profile JSON & CI (v1.8) | one-click `GET /api/diagnostics` + footer **Copy Diagnostics** button (Markdown report + clipboard fallback for PS5 browser), shareable `.json` profile export/import (`GET /api/profile/export`, strictly validated `POST /api/profile/import`), and automated GitHub Actions Windows build + headless smoke test + guardrail CI |
 | L3 + R3 held 1 s | that pad advances to the next profile slot and persists it (player 1 only writes `active_profile`); both clicks masked while held |
 | Edge Fn + a face button | jumps straight to slots 1-4; the face press is masked from the pad output |
 | Cable pulled | that pad stays registered and reports neutral frames every 50 ms; the other player keeps running |
@@ -434,7 +457,7 @@ a calibration finished, the payload stopped.
 
 | When | Toast |
 | --- | --- |
-| start-up, once the web UI is up | `DualSensePlus+ v1.7 Ready` / `Web UI: port 8899` |
+| start-up, once the web UI is up | `DualSensePlus+ 1.8.0 Ready` / `Web UI: port 8899` |
 | L3+R3, Edge Fn+face, `POST /api/select` | `DualSensePlus+ [P1]: Slot 1 - FPS Crisp` |
 | controller attached / cable out | `DualSensePlus+ [P1]: DualSense Edge connected` / `... disconnected` |
 | Phase 3B store, lock, or any failure | `DualSensePlus+ [P1]: cal ok - centre stored, NVS LOCKED` |
