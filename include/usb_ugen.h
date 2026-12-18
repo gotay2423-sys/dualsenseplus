@@ -30,6 +30,18 @@ typedef struct {
     uint16_t vid;
     uint16_t pid;
     bool     open;
+#ifdef _WIN32
+    void    *hid_handle;
+    void    *read_ev;
+    void    *write_ev;
+    void    *read_ov;     /* OVERLAPPED* for persistent async IN read    */
+    uint8_t  read_buf[128];
+    bool     read_pending;
+    char     dev_path[260];
+    uint16_t in_len;
+    uint16_t out_len;
+    uint16_t feat_len;
+#endif
 } dsplus_ugen_t;
 
 /* Scan /dev for ugen nodes and claim the first Sony DualSense found.

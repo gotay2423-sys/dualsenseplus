@@ -21,8 +21,10 @@
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
+#ifndef _WIN32
 #include <sys/stat.h>
 #include <unistd.h>
+#endif
 
 /* Room for the prefix, the formatted body, and the newline. Long lines are
  * truncated rather than dropped. */
@@ -43,28 +45,89 @@ static const char k_log_cap_warn[] =
     DSPLUS_LOG_PREFIX " log file cap (2 MB) reached; "
     "continuing on klog/stdout only\n";
 
+#ifdef _WIN32
+static char g_win_data_dir[260];
+
+const char *dsplus_data_dir(void)
+{
+    if (g_win_data_dir[0] == '\0') {
+        char exe[260];
+        DWORD n = GetModuleFileNameA(NULL, exe, (DWORD)(sizeof(exe) - 1));
+        if (n > 0 && n < sizeof(exe)) {
+            exe[n] = '\0';
+            char *sep = strrchr(exe, '\\');
+            if (!sep)
+                sep = strrchr(exe, '/');
+            if (sep) {
+                *sep = '\0';
+                snprintf(g_win_data_dir, sizeof(g_win_data_dir),
+                         "%s\\dsplus_data", exe);
+            }
+        }
+        if (g_win_data_dir[0] == '\0')
+            snprintf(g_win_data_dir, sizeof(g_win_data_dir), "dsplus_data");
+    }
+    return g_win_data_dir;
+}
+
+void dsplus_set_data_dir(const char *dir)
+{
+    if (!dir || !*dir)
+        return;
+    snprintf(g_win_data_dir, sizeof(g_win_data_dir), "%s", dir);
+}
+
+void dsplus_data_path(char *buf, size_t cap, const char *rel)
+{
+    if (!rel || !*rel)
+        snprintf(buf, cap, "%s", dsplus_data_dir());
+    else
+        snprintf(buf, cap, "%s/%s", dsplus_data_dir(), rel);
+}
+#endif
+
 static void make_data_dir(void)
 {
-    if (mkdir(DSPLUS_DATA_DIR, 0777) != 0 && errno != EEXIST)
+#ifdef _WIN32
+    const char *dir = dsplus_data_dir();
+    if (dsplus_mkdir(dir) != 0 && errno != EEXIST)
+        fprintf(stderr, DSPLUS_LOG_PREFIX " mkdir %s failed errno=%d\n",
+                dir, errno);
+#else
+    if (dsplus_mkdir(DSPLUS_DATA_DIR) != 0 && errno != EEXIST)
         fprintf(stderr, DSPLUS_LOG_PREFIX " mkdir %s failed errno=%d\n",
                 DSPLUS_DATA_DIR, errno);
+#endif
 }
 
 void dsplus_log_open(void)
 {
-    /* Line buffered stdout: a listener reading this process's output gets
-     * each line as it is produced, not when a 4 KiB block fills. */
+    /* Line buffered stdout on PS5; unbuffered on Windows UCRT because MSVC
+     * rejects size==0 with _IOLBF as an invalid parameter. */
+#ifdef _WIN32
+    setvbuf(stdout, NULL, _IONBF, 0);
+#else
     setvbuf(stdout, NULL, _IOLBF, 0);
+#endif
 
     make_data_dir();
 
     /* O_TRUNC: a fresh launch starts a fresh log, so the file always
      * describes the currently running instance. */
     g_log_bytes = 0;
+#ifdef _WIN32
+    char log_path[300];
+    dsplus_data_path(log_path, sizeof(log_path), "dsplus.log");
+    g_log_fd = open(log_path, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+    if (g_log_fd < 0)
+        fprintf(stderr, DSPLUS_LOG_PREFIX " cannot open %s errno=%d\n",
+                log_path, errno);
+#else
     g_log_fd = open(DSPLUS_LOG_PATH, O_WRONLY | O_CREAT | O_TRUNC, 0666);
     if (g_log_fd < 0)
         fprintf(stderr, DSPLUS_LOG_PREFIX " cannot open %s errno=%d\n",
                 DSPLUS_LOG_PATH, errno);
+#endif
 }
 
 /* Writes one finished line to the log file, enforcing LOG_FILE_CAP. The cap

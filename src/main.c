@@ -23,24 +23,29 @@
  * behind an explicit confirmation.
  */
 
-#include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
-#include <netinet/in.h>
-#include <poll.h>
 #include <signal.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifndef _WIN32
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
+#endif
 
 #include "ds5_hid.h"
 #include "dsplus_config.h"
+#ifdef _WIN32
+#include <shellapi.h>
+#endif
 #include "dsplus_notify.h"
 #include "profile.h"
 #include "transform.h"
@@ -56,20 +61,26 @@ static void on_signal(int sig)
     g_stop = 1;
 }
 
+#ifdef _WIN32
+static BOOL WINAPI on_win_console_ctrl(DWORD ctrl_type)
+{
+    (void)ctrl_type;
+    g_stop = 1;
+    return TRUE;
+}
+#endif
+
 static uint64_t mono_ms(void)
 {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (uint64_t)ts.tv_sec * 1000u + (uint64_t)(ts.tv_nsec / 1000000);
+    return dsplus_mono_ms();
 }
 
 static void sleep_ms(int ms)
 {
-    struct timespec ts;
-    ts.tv_sec = ms / 1000;
-    ts.tv_nsec = (long)(ms % 1000) * 1000000L;
-    nanosleep(&ts, NULL);
+    dsplus_sleep_ms(ms);
 }
+
+#ifndef _WIN32
 
 /* ---- Single instance ----------------------------------------------------
  *
@@ -255,6 +266,10 @@ static void clear_pid_file(void)
     if (strtol(buf, NULL, 10) == (long)getpid())
         unlink(DSPLUS_PID_PATH);
 }
+#else
+static int check_instance(void) { return 0; }
+static void clear_pid_file(void) {}
+#endif /* !_WIN32 */
 
 /* ---- Per-pad runtime ----------------------------------------------------
  *
@@ -293,6 +308,15 @@ typedef struct {
      * The main loop clears it and writes a zero-motor report, so a pulse can
      * never outlive the request that started it. */
     uint64_t             rumble_until_ms;
+
+    /* v1.7: per-pad hardware Test Lock (mutes virtual pad output while keeping
+     * 500/1000 Hz telemetry and circularity active). */
+    bool                 test_lock;
+    uint64_t             test_lock_last_activity_ms;
+    bool                 tl_combo_held;
+    bool                 tl_combo_fired;
+    uint64_t             tl_combo_start_ms;
+    uint32_t             prev_raw_buttons;
 
     char                 fw_text[24];
 } dsplus_pad_ctx_t;
@@ -700,6 +724,8 @@ static void telemetry_idle(dsplus_telemetry_t *tel)
         tel->accel[i] = 0.0f;
     }
     tel->poll_hz = 0;
+    tel->test_lock = false;
+    tel->test_lock_rem_ms = 0;
 }
 
 static void telemetry_frame(dsplus_telemetry_t *tel,
@@ -984,6 +1010,9 @@ static int pad_read_once(dsplus_pad_ctx_t *p, int pad)
         p->hz_win_ms = 0;
         p->hz_win_frames = 0;
         p->poll_hz = 0;
+        p->test_lock = false;
+        p->tl_combo_held = false;
+        p->tl_combo_fired = false;
         p->last_idle_ms = 0;
         submit_neutral(p);
         telemetry_idle(&p->tel);
@@ -1024,6 +1053,55 @@ static int pad_read_once(dsplus_pad_ctx_t *p, int pad)
 
     now = mono_ms();
 
+    /* v1.7: raw-USB Test Lock toggle combo (CREATE + OPTIONS hold 800 ms,
+     * pre-remap, edge-triggered so holding longer never double-toggles). */
+    if (input.create && input.options) {
+        if (!p->tl_combo_held) {
+            p->tl_combo_held = true;
+            p->tl_combo_start_ms = now;
+            p->tl_combo_fired = false;
+        } else if (!p->tl_combo_fired &&
+                   (now - p->tl_combo_start_ms >= DSPLUS_TEST_LOCK_HOLD_MS)) {
+            p->tl_combo_fired = true;
+            p->test_lock = !p->test_lock;
+            if (p->test_lock)
+                p->test_lock_last_activity_ms = now;
+            pulse_slot_switch(p);
+            dsplus_notify_send(DSPLUS_NOTIFY_KEY_NONE,
+                               p->test_lock
+                                   ? "%s [P%d]: Test Lock ON - input muted"
+                                   : "%s [P%d]: Test Lock OFF - input live",
+                               DSPLUS_NAME, pad + 1);
+            DSPLUS_LOG("%s test_lock=%d (combo)", p->tag,
+                       p->test_lock ? 1 : 0);
+            dsplus_webui_bump_rev();
+        }
+    } else {
+        p->tl_combo_held = false;
+        p->tl_combo_fired = false;
+    }
+
+    {
+        uint32_t raw_btns = dsplus_transform_raw_buttons(&input);
+        if (p->test_lock) {
+            int rl_x = p->transform.baseline_ready ? p->transform.rest_lx : 128;
+            int rl_y = p->transform.baseline_ready ? p->transform.rest_ly : 128;
+            int rr_x = p->transform.baseline_ready ? p->transform.rest_rx : 128;
+            int rr_y = p->transform.baseline_ready ? p->transform.rest_ry : 128;
+            bool active =
+                abs((int)input.lx - rl_x) > 4 ||
+                abs((int)input.ly - rl_y) > 4 ||
+                abs((int)input.rx - rr_x) > 4 ||
+                abs((int)input.ry - rr_y) > 4 ||
+                input.l2 > 8 || input.r2 > 8 ||
+                raw_btns != p->prev_raw_buttons ||
+                input.touch_active[0] || input.touch_active[1];
+            if (active)
+                p->test_lock_last_activity_ms = now;
+        }
+        p->prev_raw_buttons = raw_btns;
+    }
+
     if (dsplus_transform_apply(&p->transform, &input, now, &frame)) {
         log_profile(p);
         /* L3 + R3 (or the Edge shortcut) changed the profile: light it
@@ -1033,7 +1111,10 @@ static int pad_read_once(dsplus_pad_ctx_t *p, int pad)
         pulse_slot_switch(p);
     }
 
-    submit_frame(p, &frame);
+    if (p->test_lock)
+        submit_neutral(p);
+    else
+        submit_frame(p, &frame);
 
     p->frames++;
     if (p->hz_win_ms == 0) {
@@ -1050,6 +1131,17 @@ static int pad_read_once(dsplus_pad_ctx_t *p, int pad)
         p->hz_win_frames = p->frames;
     }
     telemetry_frame(&p->tel, &p->transform, &input, &frame, p->frames, p->poll_hz);
+    p->tel.test_lock = p->test_lock;
+    if (p->test_lock) {
+        uint64_t el = (now >= p->test_lock_last_activity_ms)
+                          ? (now - p->test_lock_last_activity_ms)
+                          : 0;
+        p->tel.test_lock_rem_ms = (el >= DSPLUS_TEST_LOCK_IDLE_MS)
+                                      ? 0u
+                                      : (uint32_t)(DSPLUS_TEST_LOCK_IDLE_MS - el);
+    } else {
+        p->tel.test_lock_rem_ms = 0;
+    }
     dsplus_webui_publish_pad(pad, &p->transform, &p->tel);
 
     if (!p->piped) {
@@ -1107,6 +1199,11 @@ static void try_connect_pad(dsplus_pad_ctx_t *pads, int pad)
     p->hz_win_frames = 0;
     p->poll_hz = 0;
     p->tel.poll_hz = 0;
+    p->test_lock = false;
+    p->tl_combo_held = false;
+    p->tl_combo_fired = false;
+    p->tel.test_lock = false;
+    p->tel.test_lock_rem_ms = 0;
 
     /* Player 1 is already registered; player 2 claims its slot here, on the
      * first controller it ever sees, and keeps it across unplugs. */
@@ -1145,12 +1242,84 @@ static void try_connect_pad(dsplus_pad_ctx_t *pads, int pad)
                        DSPLUS_NAME, pad + 1, p->tel.model);
 }
 
+static void service_testlock(dsplus_pad_ctx_t *pads, uint64_t now)
+{
+    for (int i = 0; i < DSPLUS_MAX_PADS; i++) {
+        dsplus_pad_ctx_t *p = &pads[i];
+        bool want = false;
+
+        if (dsplus_webui_take_testlock(i, &want)) {
+            p->test_lock = want;
+            if (want) {
+                p->test_lock_last_activity_ms = now;
+                submit_neutral(p);
+            }
+            p->tel.test_lock = want;
+            p->tel.test_lock_rem_ms = want ? DSPLUS_TEST_LOCK_IDLE_MS : 0;
+            dsplus_webui_publish_pad(i, &p->transform, &p->tel);
+            dsplus_webui_bump_rev();
+        }
+
+        if (p->test_lock) {
+            uint64_t el = (now >= p->test_lock_last_activity_ms)
+                              ? (now - p->test_lock_last_activity_ms)
+                              : 0;
+            if (el >= DSPLUS_TEST_LOCK_IDLE_MS) {
+                p->test_lock = false;
+                p->tel.test_lock = false;
+                p->tel.test_lock_rem_ms = 0;
+                dsplus_webui_publish_pad(i, &p->transform, &p->tel);
+                dsplus_webui_bump_rev();
+                DSPLUS_LOG("%s test_lock auto-unlocked (idle)", p->tag);
+                dsplus_notify_send(DSPLUS_NOTIFY_KEY_NONE,
+                                   "%s [P%d]: Test Lock auto-unlocked (idle)",
+                                   DSPLUS_NAME, i + 1);
+            } else {
+                p->tel.test_lock_rem_ms =
+                    (uint32_t)(DSPLUS_TEST_LOCK_IDLE_MS - el);
+            }
+        }
+    }
+}
+
+#ifdef _WIN32
+int main(int argc, char **argv)
+#else
 int main(void)
+#endif
 {
     dsplus_pad_ctx_t pads[DSPLUS_MAX_PADS];
     dsplus_pad_ctx_t *p1 = &pads[0];
     dsplus_pad_ctx_t *p2 = &pads[1];
     uint64_t last_scan_ms = 0;
+#ifdef _WIN32
+    uint16_t win_port = DSPLUS_WEBUI_PORT;
+    bool win_lan = false;
+    bool win_open_browser = true;
+
+    for (int a = 1; a < argc; a++) {
+        if (strcmp(argv[a], "--version") == 0) {
+            printf("%s v1.7 (Windows PC Edition)\n", DSPLUS_NAME);
+            return 0;
+        } else if (strcmp(argv[a], "--help") == 0 || strcmp(argv[a], "-h") == 0) {
+            printf("Usage: DualSensePlus.exe [--port N] [--lan] [--no-browser] [--data-dir PATH] [--version]\n");
+            return 0;
+        } else if (strcmp(argv[a], "--lan") == 0) {
+            win_lan = true;
+        } else if (strcmp(argv[a], "--no-browser") == 0) {
+            win_open_browser = false;
+        } else if (strcmp(argv[a], "--port") == 0 && a + 1 < argc) {
+            long pv = strtol(argv[++a], NULL, 10);
+            if (pv > 0 && pv <= 65535)
+                win_port = (uint16_t)pv;
+        } else if (strcmp(argv[a], "--data-dir") == 0 && a + 1 < argc) {
+            dsplus_set_data_dir(argv[++a]);
+        }
+    }
+    dsplus_webui_configure(win_port, win_lan);
+    timeBeginPeriod(1);
+    SetConsoleCtrlHandler(on_win_console_ctrl, TRUE);
+#endif
 
     memset(pads, 0, sizeof(pads));
 
@@ -1227,8 +1396,15 @@ int main(void)
          * only once the server thread owns the port, so the address it prints
          * is already answering. */
         dsplus_notify_send(DSPLUS_NOTIFY_KEY_NONE,
-                           "%s v1.6 Ready\nWeb UI: port %d", DSPLUS_NAME,
+                           "%s v1.7 Ready\nWeb UI: port %d", DSPLUS_NAME,
                            (int)DSPLUS_WEBUI_PORT);
+#ifdef _WIN32
+        if (win_open_browser) {
+            char url[64];
+            snprintf(url, sizeof(url), "http://127.0.0.1:%u", (unsigned)win_port);
+            ShellExecuteA(NULL, "open", url, NULL, NULL, SW_SHOWNORMAL);
+        }
+#endif
     } else {
         DSPLUS_LOG("webui: not started, tuning stays file-only");
     }
@@ -1258,7 +1434,9 @@ int main(void)
 
     while (!g_stop && !dsplus_webui_shutdown_requested()) {
         uint64_t now = mono_ms();
+#ifndef _WIN32
         struct pollfd pfds[DSPLUS_MAX_PADS];
+#endif
         int pf_pad[DSPLUS_MAX_PADS];
         int nfds = 0;
         bool yielded = false;
@@ -1303,6 +1481,9 @@ int main(void)
          * endpoint is only ever written from this thread. */
         service_live_output(pads);
 
+        /* v1.7 per-pad hardware Test Lock queue and 15 s idle failsafe. */
+        service_testlock(pads, now);
+
         /* Both pads keep reporting while their controller is away: a silent
          * slot is what makes the system think the pad went away. */
         for (int i = 0; i < DSPLUS_MAX_PADS; i++) {
@@ -1334,9 +1515,11 @@ int main(void)
                 continue;
 
             pf_pad[nfds] = i;
+#ifndef _WIN32
             pfds[nfds].fd = pads[i].usb.in_fd;
             pfds[nfds].events = POLLIN;
             pfds[nfds].revents = 0;
+#endif
             nfds++;
         }
 
@@ -1362,19 +1545,25 @@ int main(void)
         /* Block only when nothing moved: this is what lets both endpoints
          * deliver at their own rate (~500/1000 Hz) instead of being throttled
          * to a fixed frame delay. */
+#ifdef _WIN32
+        if (!yielded)
+            sleep_ms(1);
+#else
         if (!yielded &&
             poll(pfds, (nfds_t)nfds, DSPLUS_INPUT_POLL_MS) == 0) {
             for (int k = 0; k < nfds; k++)
                 pads[pf_pad[k]].eagain_streak = 0;
         }
+#endif
     }
 
     DSPLUS_LOG("shutdown requested, frames forwarded: p1 %llu, p2 %llu",
                (unsigned long long)p1->frames,
                (unsigned long long)p2->frames);
 
-    /* v1.4: never leave a test pulse running past the payload. */
+    /* v1.4/v1.7: never leave a test pulse or test lock active past shutdown. */
     for (int i = 0; i < DSPLUS_MAX_PADS; i++) {
+        pads[i].test_lock = false;
         pads[i].rumble_until_ms = 0;
         if (pads[i].connected)
             dsplus_hid_send_rumble(&pads[i].usb, &pads[i].transform.profile,
@@ -1397,6 +1586,9 @@ int main(void)
 
     DSPLUS_LOG("%s stopped", DSPLUS_NAME);
     dsplus_log_close();
+#ifdef _WIN32
+    timeEndPeriod(1);
+#endif
 
     return 0;
 }

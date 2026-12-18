@@ -26,6 +26,7 @@ SRCS := src/main.c \
         src/webui.c
 
 HDRS := include/dsplus_config.h \
+        include/dsplus_platform.h \
         include/dsplus_notify.h \
         include/usb_ugen.h \
         include/ds5_hid.h \
@@ -82,6 +83,7 @@ WIN_TARGET := $(subst /,\,$(TARGET))
 clean:
 	@-del /q $(WIN_TARGET) 2>NUL
 	@-del /q $(subst /,\,$(STRIPPED)) 2>NUL
+	@-del /q $(subst /,\,$(WIN_EXE)) 2>NUL
 
 # Optional smaller payload for sending. Kept beside the debug ELF instead of
 # replacing it, because llvm-strip refuses to write over its own input.
@@ -90,4 +92,24 @@ STRIPPED := $(TARGET:.elf=.stripped.elf)
 strip: $(TARGET)
 	"$(LLVM_BIN)/llvm-strip.exe" --strip-all $(TARGET) -o $(STRIPPED)
 
-.PHONY: all clean strip
+# Native Windows PC Edition (LLVM Clang + Windows SDK, standard Win32 libs only).
+WIN_CC     ?= "C:/Program Files/LLVM/bin/clang.exe"
+WIN_EXE    := out/DualSensePlus.exe
+WIN_SRCS   := src/main.c \
+              src/dsplus_log.c \
+              src/dsplus_notify.c \
+              src/usb_winhid.c \
+              src/ds5_hid.c \
+              src/profile.c \
+              src/transform.c \
+              src/vpad_win.c \
+              src/webui.c
+WIN_CFLAGS := -O2 -Wall -Wextra -Wno-unused-parameter -D_CRT_SECURE_NO_WARNINGS -D_CRT_NONSTDC_NO_DEPRECATE -I include
+WIN_LIBS   := -lws2_32 -lhid -lsetupapi -lshell32 -lwinmm -luser32
+
+win: $(WIN_EXE)
+
+$(WIN_EXE): $(WIN_SRCS) $(HDRS) | out
+	$(WIN_CC) $(WIN_CFLAGS) -o $@ $(WIN_SRCS) $(WIN_LIBS)
+
+.PHONY: all clean strip win

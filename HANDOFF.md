@@ -15,8 +15,9 @@ triggers, battery/mute, curve preview, chords/turbo/toggle, export/import, two p
 TV toasts, v1.2 touchpad + IMU passthrough, v1.3 hardware-rate circularity + `/api/live`,
 v1.4 button matrix + rumble/preview/anti-deadzone/invert-Y + calibration baseline,
 v1.5 authentic two-tone PS5 DualSense SVG + clickable button inspector + live USB Hz/latency pill + live input tape + one-click starter presets + mobile view switcher,
-v1.6 PS5 TV Controller Navigation Mode + iPhone standalone PWA with embedded 180x180 PNG icon + all-4-slots bundle export/import + 90 ms slot-switch haptic pulse) is
-code-complete and builds clean but has **not** run on hardware yet.
+v1.6 PS5 TV Controller Navigation Mode + iPhone standalone PWA with embedded 180x180 PNG icon + all-4-slots bundle export/import + 90 ms slot-switch haptic pulse,
+v1.7 per-pad Hardware Test Lock (`CREATE+OPTIONS` 800 ms, 15 s idle failsafe, PS5 circularity auto-lock, clean PS5 cursor editing) + Native Windows PC Edition `out/DualSensePlus.exe` with Win32 HID and runtime ViGEm/Workbench backend) is
+code-complete and builds clean (Windows PC edition live-tested on localhost; PS5 ELF pending hardware run).
 
 ## Hard rules (do not vary)
 
@@ -53,8 +54,9 @@ code-complete and builds clean but has **not** run on hardware yet.
 3. Never pass `crt1.o` (→ `duplicate symbol: __crt_syscall`).
 
 ```
-make            # -> out/dualsenseplus.elf            (537,128 B, zero warnings)
+make            # -> out/dualsenseplus.elf            (548,080 B, zero warnings)
 make strip      # -> out/dualsenseplus.stripped.elf   (329,040 B)
+make win        # -> out/DualSensePlus.exe            (435,712 B, zero warnings)
 make clean
 python3 send_payload.py out/dualsenseplus.elf --follow
 ```
@@ -81,7 +83,10 @@ Link line, for reference:
 | `src/vpad.c` | per-instance `/dev/hid` add/insert/del: every field lives in the caller's `dsplus_vpad_t`, so two pads never share a handle; `dsplus_vpad_resolve_user()` binds each pad through SceUserService (v1.1c) |
 | `src/webui.c` | one pthread HTTP/1.1 server on `0.0.0.0:8899` (v1.3 sets `TCP_NODELAY` per socket), per-pad telemetry snapshot, `/api/state`, `/api/live`, `/api/pad`, `/api/rebind`, `/api/select`, `/api/save`, `/api/reset`, `/api/export`, `/api/calibrate`, `/api/circ`, `/api/toasts`, `/api/shutdown` |
 | `include/webui.h` | telemetry struct, `publish_pad`/`sync_pad`/`take_cal`/`cal_done`/`take_rebind_mask` API, calibration op enum |
-| `include/webui_html.h` | the whole UI (HTML/CSS/JS, 146.4 KB) compiled in as one string: P1/P2 switcher, stick scopes with hardware-rate circularity sweep and 4x zoom (v1.3), v1.5 two-tone PS5 DualSense SVG with live RGB lightbar/player LEDs, clickable Button Inspector, Live Input Tape, USB Hz / UI ms pill, Quick Presets, mobile `Both\|Sticks\|Pad` switcher, and v1.6 PS5 TV Mode + PWA meta tags + 4-slot bundle & haptic controls |
+| `include/dsplus_platform.h` | cross-platform shims (`#ifdef _WIN32` vs PS5 POSIX: sockets, mutexes, threads, monotonic ms, portable data dir) |
+| `src/usb_winhid.c` | Windows native HID backend implementing `usb_ugen.h` (overlapped 500/1000 Hz IN reads, Report `0x02` OUT, Feature GET/SET, 2-player USB) |
+| `src/vpad_win.c` | Windows virtual pad backend implementing `vpad.h` (runtime `LoadLibraryA("ViGEmClient.dll")` X360 output with clean Workbench fallback) |
+| `include/webui_html.h` | the whole UI (HTML/CSS/JS, 150.5 KB) compiled in as one string: v1.0–v1.7 features including PS5 TV styling, Test Lock banner/auto-lock, optional Gamepad Nav toggle, and PC platform/vpad mode badge |
 | `include/webui_icon.h` | embedded 180x180 PNG icon (11,129 B raw PNG) served at `GET /apple-touch-icon.png` for iPhone Home Screen PWA |
 | `include/vpad.h` | `dsplus_vpad_t` (fd, handle, active, add_calls, bound_user, report), the `0xA0` report struct with an `offsetof` assert per verified field, `dsplus_login_user_list_t`, `DSPLUS_VPAD_USER_P1/_P2`, `dsplus_vpad_resolve_user()` |
 | `include/dsplus_config.h` | identity, paths, timings, `DSPLUS_MAX_PADS 2`, `DSPLUS_SETTINGS_PATH`, `DSPLUS_LOG` macro |

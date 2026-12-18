@@ -7,6 +7,57 @@
  */
 
 #include "dsplus_notify.h"
+#include "dsplus_config.h"
+
+#ifdef _WIN32
+
+#include <stdarg.h>
+#include <stdio.h>
+
+static bool g_win_notify_enabled = true;
+
+int dsplus_notify_init(void)
+{
+    g_win_notify_enabled = true;
+    return 0;
+}
+
+void dsplus_notify_shutdown(void)
+{
+}
+
+void dsplus_notify_send(int key, const char *fmt, ...)
+{
+    char buf[DSPLUS_NOTIFY_TEXT_MAX];
+    va_list ap;
+
+    (void)key;
+    if (!g_win_notify_enabled || !fmt)
+        return;
+
+    va_start(ap, fmt);
+    vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+
+    DSPLUS_LOG("notify: %s", buf);
+}
+
+void dsplus_notify_test(void)
+{
+    DSPLUS_LOG("notify: %s Test Toast", DSPLUS_NAME);
+}
+
+void dsplus_notify_set_enabled(bool on)
+{
+    g_win_notify_enabled = on;
+}
+
+bool dsplus_notify_is_enabled(void)
+{
+    return g_win_notify_enabled;
+}
+
+#else /* PS5 */
 
 #include <errno.h>
 #include <fcntl.h>
@@ -17,8 +68,6 @@
 #include <strings.h>
 #include <time.h>
 #include <unistd.h>
-
-#include "dsplus_config.h"
 
 /* ---- Notification ABI ---------------------------------------------------
  *
@@ -448,3 +497,5 @@ bool dsplus_notify_is_enabled(void)
 
     return on;
 }
+
+#endif /* _WIN32 */

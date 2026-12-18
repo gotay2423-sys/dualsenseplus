@@ -25,9 +25,11 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#ifndef _WIN32
 #include <unistd.h>
+#endif
 
-#define DSPLUS_PROFILE_PATH_MAX 128
+#define DSPLUS_PROFILE_PATH_MAX 320
 #define DSPLUS_PROFILE_FILE_MAX 4096
 
 /* Largest request body the web UI hands to the key=value parser. Matches the
@@ -261,9 +263,29 @@ static void buf_add(char *buf, size_t cap, size_t *len, const char *fmt, ...)
         *len = cap - 1;
 }
 
+static void profile_dir_path(char *out, size_t cap)
+{
+#ifdef _WIN32
+    dsplus_data_path(out, cap, "profiles");
+#else
+    snprintf(out, cap, "%s", DSPLUS_PROFILE_DIR);
+#endif
+}
+
+static void active_file_path(char *out, size_t cap)
+{
+#ifdef _WIN32
+    dsplus_data_path(out, cap, "active_profile");
+#else
+    snprintf(out, cap, "%s", DSPLUS_ACTIVE_PATH);
+#endif
+}
+
 static void slot_path(int slot, char *out, size_t cap)
 {
-    snprintf(out, cap, "%s/profile_%d.cfg", DSPLUS_PROFILE_DIR, slot);
+    char dir[280];
+    profile_dir_path(dir, sizeof(dir));
+    snprintf(out, cap, "%s/profile_%d.cfg", dir, slot);
 }
 
 /* ---- Defaults ----------------------------------------------------------- */
@@ -782,8 +804,11 @@ int dsplus_profile_apply_text(dsplus_profile_t *p, const char *text, size_t len)
 int dsplus_profile_active_load(void)
 {
     char buf[32];
+    char path[DSPLUS_PROFILE_PATH_MAX];
 
-    int fd = open(DSPLUS_ACTIVE_PATH, O_RDONLY);
+    active_file_path(path, sizeof(path));
+
+    int fd = open(path, O_RDONLY);
     if (fd < 0)
         return 0;
 
@@ -808,14 +833,16 @@ int dsplus_profile_active_save(int slot)
         return -1;
 
     char buf[32];
+    char path[DSPLUS_PROFILE_PATH_MAX];
     int len = snprintf(buf, sizeof(buf), "%d\n", slot);
     if (len <= 0)
         return -1;
 
-    int fd = open(DSPLUS_ACTIVE_PATH, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+    active_file_path(path, sizeof(path));
+
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0666);
     if (fd < 0) {
-        DSPLUS_LOG("profiles: cannot write %s errno=%d", DSPLUS_ACTIVE_PATH,
-                   errno);
+        DSPLUS_LOG("profiles: cannot write %s errno=%d", path, errno);
         return -1;
     }
 
@@ -826,9 +853,14 @@ int dsplus_profile_active_save(int slot)
 
 int dsplus_profile_ensure(void)
 {
-    if (mkdir(DSPLUS_PROFILE_DIR, 0777) != 0 && errno != EEXIST) {
-        DSPLUS_LOG("profiles: mkdir %s failed errno=%d", DSPLUS_PROFILE_DIR,
-                   errno);
+    char dir[DSPLUS_PROFILE_PATH_MAX];
+    char active_p[DSPLUS_PROFILE_PATH_MAX];
+
+    profile_dir_path(dir, sizeof(dir));
+    active_file_path(active_p, sizeof(active_p));
+
+    if (dsplus_mkdir(dir) != 0 && errno != EEXIST) {
+        DSPLUS_LOG("profiles: mkdir %s failed errno=%d", dir, errno);
         return -1;
     }
 
@@ -848,9 +880,9 @@ int dsplus_profile_ensure(void)
         DSPLUS_LOG("profiles: created %s (%s)", path, p.name);
     }
 
-    if (access(DSPLUS_ACTIVE_PATH, F_OK) != 0) {
+    if (access(active_p, F_OK) != 0) {
         dsplus_profile_active_save(0);
-        DSPLUS_LOG("profiles: %s initialised to slot 0", DSPLUS_ACTIVE_PATH);
+        DSPLUS_LOG("profiles: %s initialised to slot 0", active_p);
     }
 
     return 0;

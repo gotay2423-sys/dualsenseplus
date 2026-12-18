@@ -16,10 +16,12 @@
 #include "ds5_hid.h"
 
 #include <errno.h>
+#ifndef _WIN32
 #include <pthread.h>
+#include <time.h>
+#endif
 #include <stdio.h>
 #include <string.h>
-#include <time.h>
 
 /* Report 0x20 is 64 bytes on USB. */
 #define DSPLUS_FW_INFO_REPORT_ID  0x20
@@ -79,22 +81,37 @@
 /* lightbar_setup: light on, which also cancels the power-on fade. */
 #define DSPLUS_OUT_LIGHTBAR_ON      0x02
 
+#ifdef _WIN32
+static volatile LONG g_feature_lock_val;
+static int feat_mutex_trylock(void)
+{
+    return InterlockedCompareExchange(&g_feature_lock_val, 1, 0) == 0 ? 0 : -1;
+}
+static void feat_mutex_unlock(void)
+{
+    InterlockedExchange(&g_feature_lock_val, 0);
+}
+#else
 static pthread_mutex_t g_feature_lock = PTHREAD_MUTEX_INITIALIZER;
+static int feat_mutex_trylock(void)
+{
+    return pthread_mutex_trylock(&g_feature_lock) == 0 ? 0 : -1;
+}
+static void feat_mutex_unlock(void)
+{
+    pthread_mutex_unlock(&g_feature_lock);
+}
+#endif
 static bool g_poisoned;
 
 static uint64_t mono_ms(void)
 {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (uint64_t)ts.tv_sec * 1000u + (uint64_t)(ts.tv_nsec / 1000000);
+    return dsplus_mono_ms();
 }
 
 static void sleep_ms(int ms)
 {
-    struct timespec ts;
-    ts.tv_sec = ms / 1000;
-    ts.tv_nsec = (long)(ms % 1000) * 1000000L;
-    nanosleep(&ts, NULL);
+    dsplus_sleep_ms(ms);
 }
 
 void dsplus_hid_mark_poisoned(void)
@@ -143,7 +160,7 @@ static bool feature_lock(void)
     uint64_t start = mono_ms();
 
     for (;;) {
-        if (pthread_mutex_trylock(&g_feature_lock) == 0)
+        if (feat_mutex_trylock() == 0)
             return true;
 
         if (mono_ms() - start >= (uint64_t)DSPLUS_FEATURE_TIMEOUT_MS) {
@@ -158,7 +175,7 @@ static bool feature_lock(void)
 
 static void feature_unlock(void)
 {
-    pthread_mutex_unlock(&g_feature_lock);
+    feat_mutex_unlock();
 }
 
 static uint16_t le16(const uint8_t *p)

@@ -111,10 +111,11 @@ the link dies with `cannot open Files\LLVM\bin/../../`.
 ```sh
 make            # -> out/dualsenseplus.elf
 make strip      # -> out/dualsenseplus.stripped.elf
+make win        # -> out/DualSensePlus.exe (Windows PC Edition)
 make clean
 ```
 
-Current sizes: **537,128 B** unstripped, **329,040 B** stripped.
+Current sizes: **548,080 B** unstripped PS5 ELF, **329,040 B** stripped PS5 ELF, **435,712 B** Windows EXE.
 
 ## Send, and hot redeploy
 
@@ -226,6 +227,7 @@ rate line is measured, not assumed.
 | `POST /api/preview` (v1.4) | lightbar and trigger blocks of a report 0x02 built from the form, applied in RAM; the slot file and the running profile are untouched |
 | Live UI telemetry & presets (v1.5) | two-tone PS5 DualSense SVG with live RGB lightbar & player LEDs, clickable Button Inspector (jumps straight to Buttons remap row), 6-chip Live Input Tape, real per-pad USB polling rate (`"hz"` in `/api/live` & `/api/state`) + client UI latency pill, 4 unsaved Quick Presets (`Stock`, `FPS Crisp`, `Anti-Drift`, `Hair-Trigger`), and mobile `Both \| Sticks \| Pad` switcher |
 | TV Mode, PWA, Bundle & Haptics (v1.6) | PS5 TV Controller Navigation Mode (auto-enabled on `PlayStation 5` UA + manual toggle, Keyboard + HTML5 Gamepad API, focus ring, bottom legend bar), iPhone standalone PWA (`/manifest.json`, embedded 180x180 PNG at `/apple-touch-icon.png`), all-4-slots bundle backup/restore (`GET/POST /api/bundle`), and 90 ms slot-switch haptic pulse (`POST /api/haptic`, persisted as `slot_haptic` in `settings.cfg`) |
+| Test Lock & Windows PC Edition (v1.7) | per-pad hardware Test Lock (`CREATE+OPTIONS` 800 ms raw hold or `POST /api/testlock`, submits neutral frames while streaming live telemetry, 15 s idle auto-unlock, auto-locks during PS5 Circularity, keeps PS5 browser Gamepad Nav OFF by default so native cursor editing never double-fires); native Windows PC build (`make win` -> `out/DualSensePlus.exe`) sharing 100% of `ds5_hid.c`/`transform.c`/`profile.c`/`webui.c`/`webui_html.h`, with native Win32 HID (`src/usb_winhid.c`) and runtime `ViGEmClient.dll` X360 output / Workbench fallback (`src/vpad_win.c`) |
 | L3 + R3 held 1 s | that pad advances to the next profile slot and persists it (player 1 only writes `active_profile`); both clicks masked while held |
 | Edge Fn + a face button | jumps straight to slots 1-4; the face press is masked from the pad output |
 | Cable pulled | that pad stays registered and reports neutral frames every 50 ms; the other player keeps running |

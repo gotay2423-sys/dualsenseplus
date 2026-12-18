@@ -26,10 +26,6 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <math.h>
-#include <netinet/in.h>
-#include <netinet/tcp.h>
-#include <poll.h>
-#include <pthread.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdbool.h>
@@ -37,11 +33,17 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/types.h>
+#ifndef _WIN32
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <poll.h>
+#include <pthread.h>
 #include <strings.h>
 #include <sys/socket.h>
 #include <sys/time.h>
-#include <sys/types.h>
 #include <unistd.h>
+#endif
 
 #include "dsplus_notify.h"
 #include "transform.h"
@@ -54,7 +56,7 @@
 #define DSPLUS_WEBUI_POLL_MS   200   /* accept() wake-up granularity        */
 
 typedef struct {
-    pthread_mutex_t    lock;
+    dsplus_mutex_t     lock;
 
     /* One telemetry snapshot per pad; the HTTP side always reads the pad the
      * browser selected (view_pad). */
@@ -112,14 +114,48 @@ typedef struct {
 
     /* v1.6 global preference: subtle 90 ms haptic pulse on slot switch. */
     bool               slot_haptic;
+
+    /* v1.7 per-pad hardware Test Lock queue (POST /api/testlock). */
+    bool               pending_testlock[DSPLUS_MAX_PADS];
+    bool               pending_testlock_val[DSPLUS_MAX_PADS];
+
+    /* v1.7 virtual pad mode label ("ps5_hid", "vigem_x360", "workbench"). */
+    char               vpad_mode[24];
 } dsplus_webui_state_t;
 
 static dsplus_webui_state_t g_state;
-static pthread_t            g_thread;
+static dsplus_thread_t      g_thread;
 static volatile int         g_stop;
 static volatile int         g_shutdown_req;   /* POST /api/shutdown arrived  */
-static volatile int         g_listen_fd = -1;
+static volatile dsplus_sock_t g_listen_fd = DSPLUS_INVALID_SOCK;
 static bool                 g_started;
+static uint16_t             g_cfg_port = DSPLUS_WEBUI_PORT;
+#ifdef _WIN32
+static bool                 g_cfg_lan = false;
+static bool                 g_wsa_up = false;
+#else
+static bool                 g_cfg_lan = true;
+#endif
+
+void dsplus_webui_configure(uint16_t port, bool bind_lan)
+{
+    if (port > 0)
+        g_cfg_port = port;
+    g_cfg_lan = bind_lan;
+}
+
+void dsplus_webui_set_vpad_mode(const char *mode)
+{
+    if (!mode || !*mode)
+        return;
+    if (g_started)
+        dsplus_mutex_lock(&g_state.lock);
+    snprintf(g_state.vpad_mode, sizeof(g_state.vpad_mode), "%s", mode);
+    if (g_started) {
+        g_state.rev++;
+        dsplus_mutex_unlock(&g_state.lock);
+    }
+}
 
 /* Single server thread, so the request/response scratch stays static instead
  * of eating thread stack. Nothing else in the process touches these. */
@@ -210,11 +246,16 @@ static void json_escape(char *dst, size_t cap, const char *src)
 
 /* ---- HTTP plumbing ------------------------------------------------------ */
 
-static void send_all(int fd, const char *buf, size_t len)
+static void send_all(dsplus_sock_t fd, const char *buf, size_t len)
 {
     size_t off = 0;
 
     while (off < len) {
+#ifdef _WIN32
+        int n = send(fd, buf + off, (int)(len - off), 0);
+        if (n <= 0)
+            return;
+#else
         ssize_t n = send(fd, buf + off, len - off, 0);
         if (n < 0) {
             if (errno == EINTR)
@@ -223,11 +264,12 @@ static void send_all(int fd, const char *buf, size_t len)
         }
         if (n == 0)
             return;
+#endif
         off += (size_t)n;
     }
 }
 
-static void respond_extra(int fd, int code, const char *status,
+static void respond_extra(dsplus_sock_t fd, int code, const char *status,
                           const char *ctype, const char *extra_hdrs,
                           const void *body, size_t blen)
 {
@@ -248,20 +290,20 @@ static void respond_extra(int fd, int code, const char *status,
         send_all(fd, (const char *)body, blen);
 }
 
-static void respond(int fd, int code, const char *status, const char *ctype,
+static void respond(dsplus_sock_t fd, int code, const char *status, const char *ctype,
                     const char *body, size_t blen)
 {
     respond_extra(fd, code, status, ctype, "Cache-Control: no-store\r\n",
                   body, blen);
 }
 
-static void respond_json(int fd, int code, const char *status, const char *body)
+static void respond_json(dsplus_sock_t fd, int code, const char *status, const char *body)
 {
     respond(fd, code, status, "application/json", body,
             body ? strlen(body) : 0);
 }
 
-static void respond_text(int fd, int code, const char *status, const char *text)
+static void respond_text(dsplus_sock_t fd, int code, const char *status, const char *text)
 {
     respond(fd, code, status, "text/plain; charset=utf-8", text,
             text ? strlen(text) : 0);
@@ -564,9 +606,10 @@ static size_t build_state_json(char *out, size_t cap)
     bool slot_haptic;
     bool circ_on;
     bool circ_out;
+    char vpad_mode[24];
     uint32_t rev;
 
-    pthread_mutex_lock(&g_state.lock);
+    dsplus_mutex_lock(&g_state.lock);
     view = g_state.view_pad;
     if (view < 0 || view >= DSPLUS_MAX_PADS)
         view = 0;
@@ -581,7 +624,9 @@ static size_t build_state_json(char *out, size_t cap)
     circ_out = g_state.circ_out[view];
     rev = g_state.rev;
     slot_haptic = g_state.slot_haptic;
-    pthread_mutex_unlock(&g_state.lock);
+    snprintf(vpad_mode, sizeof(vpad_mode), "%s",
+             g_state.vpad_mode[0] ? g_state.vpad_mode : "ps5_hid");
+    dsplus_mutex_unlock(&g_state.lock);
 
     /* Global, not per pad: read outside the state lock so the notify module's
      * own lock is never taken while this one is held. */
@@ -710,9 +755,14 @@ static size_t build_state_json(char *out, size_t cap)
     }
 
     len = jadd(out, cap, len,
-               "],\"toasts_enabled\":%s,\"slot_haptic\":%s}",
+               "],\"toasts_enabled\":%s,\"slot_haptic\":%s,"
+               "\"test_lock\":%s,\"test_lock_rem_ms\":%u,"
+               "\"platform\":\"%s\",\"vpad_mode\":\"%s\"}",
                toasts ? "true" : "false",
-               slot_haptic ? "true" : "false");
+               slot_haptic ? "true" : "false",
+               tel.test_lock ? "true" : "false",
+               (unsigned)tel.test_lock_rem_ms,
+               DSPLUS_PLATFORM_NAME, vpad_mode);
 
     return len;
 }
@@ -735,7 +785,7 @@ static size_t build_live_json(char *out, size_t cap)
     int view;
     int active;
 
-    pthread_mutex_lock(&g_state.lock);
+    dsplus_mutex_lock(&g_state.lock);
     view = g_state.view_pad;
     if (view < 0 || view >= DSPLUS_MAX_PADS)
         view = 0;
@@ -746,16 +796,19 @@ static size_t build_live_json(char *out, size_t cap)
     circ_on = g_state.circ_on[view];
     circ_out = g_state.circ_out[view];
     rev = g_state.rev;
-    pthread_mutex_unlock(&g_state.lock);
+    dsplus_mutex_unlock(&g_state.lock);
 
     size_t len = 0;
 
     len = jadd(out, cap, len,
                "{\"rev\":%u,\"pad\":%d,\"connected\":%s,\"frames\":%llu,"
-               "\"hz\":%u,\"active\":%d,\"mute\":%s,",
+               "\"hz\":%u,\"active\":%d,\"mute\":%s,"
+               "\"test_lock\":%s,\"test_lock_rem_ms\":%u,",
                (unsigned)rev, view, tel.connected ? "true" : "false",
                (unsigned long long)tel.frames, (unsigned)tel.poll_hz, active,
-               tel.mute ? "true" : "false");
+               tel.mute ? "true" : "false",
+               tel.test_lock ? "true" : "false",
+               (unsigned)tel.test_lock_rem_ms);
 
     len = jadd(out, cap, len, "\"battery\":{\"pct\":%u,\"state\":%u},",
                (unsigned)tel.battery_pct, (unsigned)tel.battery_state);
@@ -810,13 +863,13 @@ static size_t build_live_json(char *out, size_t cap)
 
 static const char k_ok_true[] = "{\"ok\":true}";
 
-static void handle_state(int fd)
+static void handle_state(dsplus_sock_t fd)
 {
     size_t len = build_state_json(g_json, sizeof(g_json));
     respond(fd, 200, "OK", "application/json", g_json, len);
 }
 
-static void handle_live(int fd)
+static void handle_live(dsplus_sock_t fd)
 {
     size_t len = build_live_json(g_json, sizeof(g_json));
     respond(fd, 200, "OK", "application/json", g_json, len);
@@ -830,26 +883,26 @@ static void handle_live(int fd)
  * it onto the socket before this returns. A missing ?slot= means the slot the
  * controller is running right now.
  */
-static void handle_export(int fd, const char *query)
+static void handle_export(dsplus_sock_t fd, const char *query)
 {
     dsplus_profile_t p;
     int slot;
 
     if (query_slot(query, &slot) != 0) {
-        pthread_mutex_lock(&g_state.lock);
+        dsplus_mutex_lock(&g_state.lock);
         int view = g_state.view_pad;
         if (view < 0 || view >= DSPLUS_MAX_PADS)
             view = 0;
         slot = g_state.pad_slots[view];
-        pthread_mutex_unlock(&g_state.lock);
+        dsplus_mutex_unlock(&g_state.lock);
     }
 
     if (slot < 0 || slot >= DSPLUS_PROFILE_SLOTS)
         slot = 0;
 
-    pthread_mutex_lock(&g_state.lock);
+    dsplus_mutex_lock(&g_state.lock);
     p = g_state.profiles[slot];
-    pthread_mutex_unlock(&g_state.lock);
+    dsplus_mutex_unlock(&g_state.lock);
 
     size_t len = dsplus_profile_format(slot, &p, g_json, sizeof(g_json));
 
@@ -862,10 +915,21 @@ static void handle_export(int fd, const char *query)
 
 #define HAPTIC_SETTINGS_KEY "slot_haptic"
 
+static void settings_file_path(char *out, size_t cap)
+{
+#ifdef _WIN32
+    dsplus_data_path(out, cap, "settings.cfg");
+#else
+    snprintf(out, cap, "%s", DSPLUS_SETTINGS_PATH);
+#endif
+}
+
 static bool haptic_settings_load(void)
 {
     char buf[512];
-    int fd = open(DSPLUS_SETTINGS_PATH, O_RDONLY);
+    char spath[320];
+    settings_file_path(spath, sizeof(spath));
+    int fd = open(spath, O_RDONLY);
     if (fd < 0)
         return true;
 
@@ -914,8 +978,10 @@ static void haptic_settings_save(bool on)
     size_t olen = 0;
     const size_t klen = sizeof(HAPTIC_SETTINGS_KEY) - 1;
     ssize_t n = -1;
+    char spath[320];
 
-    int fd = open(DSPLUS_SETTINGS_PATH, O_RDONLY);
+    settings_file_path(spath, sizeof(spath));
+    int fd = open(spath, O_RDONLY);
     if (fd >= 0) {
         n = read(fd, in, sizeof(in) - 1);
         close(fd);
@@ -953,7 +1019,7 @@ static void haptic_settings_save(bool on)
         olen += (size_t)ll;
     }
 
-    fd = open(DSPLUS_SETTINGS_PATH, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+    fd = open(spath, O_WRONLY | O_CREAT | O_TRUNC, 0666);
     if (fd < 0)
         return;
 
@@ -964,14 +1030,14 @@ static void haptic_settings_save(bool on)
 
 /* ---- v1.6 All-4-Slots bundle export/import ------------------------------ */
 
-static void handle_bundle_get(int fd)
+static void handle_bundle_get(dsplus_sock_t fd)
 {
     dsplus_profile_t prof[DSPLUS_PROFILE_SLOTS];
     size_t len = 0;
 
-    pthread_mutex_lock(&g_state.lock);
+    dsplus_mutex_lock(&g_state.lock);
     memcpy(prof, g_state.profiles, sizeof(prof));
-    pthread_mutex_unlock(&g_state.lock);
+    dsplus_mutex_unlock(&g_state.lock);
 
     len = jadd(g_json, sizeof(g_json), len,
                "# DualSensePlus+ 4-slot bundle\n");
@@ -1014,7 +1080,7 @@ static int parse_bundle_header(const char *line, size_t len)
     return line[0] - '0';
 }
 
-static void handle_bundle_post(int fd, int blen, const dsplus_req_ctx_t *ctx)
+static void handle_bundle_post(dsplus_sock_t fd, int blen, const dsplus_req_ctx_t *ctx)
 {
     const char *p = g_body;
     const char *end = g_body + blen;
@@ -1034,20 +1100,20 @@ static void handle_bundle_post(int fd, int blen, const dsplus_req_ctx_t *ctx)
                 sec_start && p > sec_start) {
                 dsplus_profile_t prof;
 
-                pthread_mutex_lock(&g_state.lock);
+                dsplus_mutex_lock(&g_state.lock);
                 prof = g_state.profiles[cur_slot];
-                pthread_mutex_unlock(&g_state.lock);
+                dsplus_mutex_unlock(&g_state.lock);
 
                 if (dsplus_profile_apply_text(&prof, sec_start,
                                               (size_t)(p - sec_start)) == 0) {
                     if (dsplus_profile_save(cur_slot, &prof) == 0) {
-                        pthread_mutex_lock(&g_state.lock);
+                        dsplus_mutex_lock(&g_state.lock);
                         g_state.profiles[cur_slot] = prof;
                         for (int pad = 0; pad < DSPLUS_MAX_PADS; pad++) {
                             if (g_state.pad_slots[pad] == cur_slot)
                                 g_state.pending_apply_mask |= (1u << pad);
                         }
-                        pthread_mutex_unlock(&g_state.lock);
+                        dsplus_mutex_unlock(&g_state.lock);
                         count++;
                     }
                 }
@@ -1080,7 +1146,7 @@ static void handle_bundle_post(int fd, int blen, const dsplus_req_ctx_t *ctx)
     respond_json(fd, 200, "OK", g_json);
 }
 
-static void handle_haptic(int fd, int blen, const dsplus_req_ctx_t *ctx)
+static void handle_haptic(dsplus_sock_t fd, int blen, const dsplus_req_ctx_t *ctx)
 {
     char text[16];
     bool on;
@@ -1092,15 +1158,15 @@ static void handle_haptic(int fd, int blen, const dsplus_req_ctx_t *ctx)
             return;
         }
         on = (text[0] == '1');
-        pthread_mutex_lock(&g_state.lock);
+        dsplus_mutex_lock(&g_state.lock);
         g_state.slot_haptic = on;
         g_state.rev++;
-        pthread_mutex_unlock(&g_state.lock);
+        dsplus_mutex_unlock(&g_state.lock);
         haptic_settings_save(on);
     } else {
-        pthread_mutex_lock(&g_state.lock);
+        dsplus_mutex_lock(&g_state.lock);
         on = g_state.slot_haptic;
-        pthread_mutex_unlock(&g_state.lock);
+        dsplus_mutex_unlock(&g_state.lock);
     }
 
     snprintf(g_json, sizeof(g_json), "{\"ok\":true,\"enabled\":%s}",
@@ -1108,7 +1174,41 @@ static void handle_haptic(int fd, int blen, const dsplus_req_ctx_t *ctx)
     respond_json(fd, 200, "OK", g_json);
 }
 
-static void handle_select(int fd, int blen, const char *query,
+static void handle_testlock(dsplus_sock_t fd, int blen,
+                            const dsplus_req_ctx_t *ctx)
+{
+    char text[16];
+    bool on;
+    int view;
+
+    if (body_value(g_body, blen, "on", text, sizeof(text)) != 0 ||
+        (strcmp(text, "0") != 0 && strcmp(text, "1") != 0)) {
+        log_400(ctx, "on must be 0 or 1");
+        respond_text(fd, 400, "Bad Request", "on must be 0 or 1\n");
+        return;
+    }
+
+    on = (text[0] == '1');
+
+    dsplus_mutex_lock(&g_state.lock);
+    view = g_state.view_pad;
+    if (view < 0 || view >= DSPLUS_MAX_PADS)
+        view = 0;
+    g_state.pending_testlock[view] = true;
+    g_state.pending_testlock_val[view] = on;
+    g_state.tel[view].test_lock = on;
+    g_state.tel[view].test_lock_rem_ms = on ? DSPLUS_TEST_LOCK_IDLE_MS : 0;
+    g_state.rev++;
+    dsplus_mutex_unlock(&g_state.lock);
+
+    DSPLUS_LOG("webui testlock pad=%d on=%d", view, on ? 1 : 0);
+
+    snprintf(g_json, sizeof(g_json), "{\"ok\":true,\"test_lock\":%s}",
+             on ? "true" : "false");
+    respond_json(fd, 200, "OK", g_json);
+}
+
+static void handle_select(dsplus_sock_t fd, int blen, const char *query,
                           const dsplus_req_ctx_t *ctx)
 {
     int slot;
@@ -1120,7 +1220,7 @@ static void handle_select(int fd, int blen, const char *query,
         return;
     }
 
-    pthread_mutex_lock(&g_state.lock);
+    dsplus_mutex_lock(&g_state.lock);
     view = g_state.view_pad;
     if (view < 0 || view >= DSPLUS_MAX_PADS)
         view = 0;
@@ -1129,7 +1229,7 @@ static void handle_select(int fd, int blen, const char *query,
     if (view == 0)
         g_state.active_slot = slot;
     g_state.rev++;
-    pthread_mutex_unlock(&g_state.lock);
+    dsplus_mutex_unlock(&g_state.lock);
 
     /* Persist first: if /data refuses the write the switch still happens in
      * memory and the UI reports success on the live state, which is what the
@@ -1143,7 +1243,7 @@ static void handle_select(int fd, int blen, const char *query,
 
 /* POST /api/pad: pick which controller the page is looking at. Purely a view
  * switch - no transform, controller or file is touched. */
-static void handle_pad(int fd, int blen, const dsplus_req_ctx_t *ctx)
+static void handle_pad(dsplus_sock_t fd, int blen, const dsplus_req_ctx_t *ctx)
 {
     char text[16];
 
@@ -1162,10 +1262,10 @@ static void handle_pad(int fd, int blen, const dsplus_req_ctx_t *ctx)
         return;
     }
 
-    pthread_mutex_lock(&g_state.lock);
+    dsplus_mutex_lock(&g_state.lock);
     g_state.view_pad = (int)pad;
     g_state.rev++;
-    pthread_mutex_unlock(&g_state.lock);
+    dsplus_mutex_unlock(&g_state.lock);
 
     respond_json(fd, 200, "OK", k_ok_true);
 }
@@ -1177,13 +1277,13 @@ static void handle_pad(int fd, int blen, const dsplus_req_ctx_t *ctx)
  * This thread never touches /dev/hid: it only sets a bit and answers, and the
  * input loop does the destroy/resolve/create in dsplus_webui_take_rebind_mask()
  * at a safe point between two transform passes. */
-static void handle_rebind(int fd, int blen, const dsplus_req_ctx_t *ctx)
+static void handle_rebind(dsplus_sock_t fd, int blen, const dsplus_req_ctx_t *ctx)
 {
     char text[16];
     int pad;
     bool busy;
 
-    pthread_mutex_lock(&g_state.lock);
+    dsplus_mutex_lock(&g_state.lock);
 
     pad = g_state.view_pad;
     if (pad < 0 || pad >= DSPLUS_MAX_PADS)
@@ -1194,7 +1294,7 @@ static void handle_rebind(int fd, int blen, const dsplus_req_ctx_t *ctx)
         long v = strtol(text, &end, 10);
 
         if (end == text || *end != '\0' || v < 0 || v >= DSPLUS_MAX_PADS) {
-            pthread_mutex_unlock(&g_state.lock);
+            dsplus_mutex_unlock(&g_state.lock);
             log_400(ctx, "pad out of range");
             respond_text(fd, 400, "Bad Request", "pad must be 0 or 1\n");
             return;
@@ -1210,7 +1310,7 @@ static void handle_rebind(int fd, int blen, const dsplus_req_ctx_t *ctx)
         g_state.rev++;
     }
 
-    pthread_mutex_unlock(&g_state.lock);
+    dsplus_mutex_unlock(&g_state.lock);
 
     DSPLUS_LOG("webui rebind pad=%d%s", pad, busy ? " (already queued)" : "");
 
@@ -1245,7 +1345,7 @@ static int parse_motor(const char *val, uint8_t *out)
 
 /* POST /api/rumble: left=0..255, right=0..255, ms=100..1500 (default 500).
  * Optional pad=0|1; absent means the pad the page is viewing. */
-static void handle_rumble(int fd, int blen, const dsplus_req_ctx_t *ctx)
+static void handle_rumble(dsplus_sock_t fd, int blen, const dsplus_req_ctx_t *ctx)
 {
     char text[16];
     uint8_t left = 0, right = 0;
@@ -1278,7 +1378,7 @@ static void handle_rumble(int fd, int blen, const dsplus_req_ctx_t *ctx)
         ms = (int)v;
     }
 
-    pthread_mutex_lock(&g_state.lock);
+    dsplus_mutex_lock(&g_state.lock);
 
     pad = g_state.view_pad;
     if (pad < 0 || pad >= DSPLUS_MAX_PADS)
@@ -1289,7 +1389,7 @@ static void handle_rumble(int fd, int blen, const dsplus_req_ctx_t *ctx)
         long v = strtol(text, &end, 10);
 
         if (end == text || *end != '\0' || v < 0 || v >= DSPLUS_MAX_PADS) {
-            pthread_mutex_unlock(&g_state.lock);
+            dsplus_mutex_unlock(&g_state.lock);
             log_400(ctx, "pad out of range");
             respond_text(fd, 400, "Bad Request", "pad must be 0 or 1\n");
             return;
@@ -1302,7 +1402,7 @@ static void handle_rumble(int fd, int blen, const dsplus_req_ctx_t *ctx)
     g_state.rumble_right[pad] = right;
     g_state.rumble_ms[pad] = (uint16_t)ms;
 
-    pthread_mutex_unlock(&g_state.lock);
+    dsplus_mutex_unlock(&g_state.lock);
 
     DSPLUS_LOG("webui rumble pad=%d L=%u R=%u ms=%d", pad,
                (unsigned)left, (unsigned)right, ms);
@@ -1392,7 +1492,7 @@ static int parse_channel(const char *val, uint8_t *out)
  * page is showing to the viewed pad, in RAM only. Anything omitted keeps the
  * profile's value, so the Triggers tab can change one trigger without having to
  * echo the whole profile back. */
-static void handle_preview(int fd, int blen, const dsplus_req_ctx_t *ctx)
+static void handle_preview(dsplus_sock_t fd, int blen, const dsplus_req_ctx_t *ctx)
 {
     char text[16];
     dsplus_preview_t pv;
@@ -1400,7 +1500,7 @@ static void handle_preview(int fd, int blen, const dsplus_req_ctx_t *ctx)
     int pad;
     int slot;
 
-    pthread_mutex_lock(&g_state.lock);
+    dsplus_mutex_lock(&g_state.lock);
 
     pad = g_state.view_pad;
     if (pad < 0 || pad >= DSPLUS_MAX_PADS)
@@ -1411,7 +1511,7 @@ static void handle_preview(int fd, int blen, const dsplus_req_ctx_t *ctx)
         long v = strtol(text, &end, 10);
 
         if (end == text || *end != '\0' || v < 0 || v >= DSPLUS_MAX_PADS) {
-            pthread_mutex_unlock(&g_state.lock);
+            dsplus_mutex_unlock(&g_state.lock);
             log_400(ctx, "pad out of range");
             respond_text(fd, 400, "Bad Request", "pad must be 0 or 1\n");
             return;
@@ -1432,7 +1532,7 @@ static void handle_preview(int fd, int blen, const dsplus_req_ctx_t *ctx)
     pv.g = base->led_g;
     pv.b = base->led_b;
 
-    pthread_mutex_unlock(&g_state.lock);
+    dsplus_mutex_unlock(&g_state.lock);
 
     if (body_value(g_body, blen, "r", text, sizeof(text)) == 0 &&
         parse_channel(text, &pv.r) != 0) {
@@ -1469,10 +1569,10 @@ static void handle_preview(int fd, int blen, const dsplus_req_ctx_t *ctx)
         return;
     }
 
-    pthread_mutex_lock(&g_state.lock);
+    dsplus_mutex_lock(&g_state.lock);
     g_state.preview[pad] = pv;
     g_state.pending_preview[pad] = true;
-    pthread_mutex_unlock(&g_state.lock);
+    dsplus_mutex_unlock(&g_state.lock);
 
     DSPLUS_LOG("webui preview pad=%d rgb=%u/%u/%u l2=%d r2=%d", pad,
                (unsigned)pv.r, (unsigned)pv.g, (unsigned)pv.b,
@@ -1498,7 +1598,7 @@ static void handle_preview(int fd, int blen, const dsplus_req_ctx_t *ctx)
  * because its whole purpose is proving that the notification path works; a
  * silently dropped test would prove nothing.
  */
-static void handle_toasts(int fd, int blen, const dsplus_req_ctx_t *ctx)
+static void handle_toasts(dsplus_sock_t fd, int blen, const dsplus_req_ctx_t *ctx)
 {
     char text[16];
 
@@ -1523,7 +1623,7 @@ static void handle_toasts(int fd, int blen, const dsplus_req_ctx_t *ctx)
     respond_json(fd, 200, "OK", g_json);
 }
 
-static void handle_save(int fd, int blen, const char *query,
+static void handle_save(dsplus_sock_t fd, int blen, const char *query,
                         const dsplus_req_ctx_t *ctx)
 {
     int slot;
@@ -1536,9 +1636,9 @@ static void handle_save(int fd, int blen, const char *query,
 
     dsplus_profile_t p;
 
-    pthread_mutex_lock(&g_state.lock);
+    dsplus_mutex_lock(&g_state.lock);
     p = g_state.profiles[slot];
-    pthread_mutex_unlock(&g_state.lock);
+    dsplus_mutex_unlock(&g_state.lock);
 
     if (dsplus_profile_apply_text(&p, g_body, (size_t)blen) != 0) {
         log_400(ctx, "empty body");
@@ -1552,7 +1652,7 @@ static void handle_save(int fd, int blen, const char *query,
         return;
     }
 
-    pthread_mutex_lock(&g_state.lock);
+    dsplus_mutex_lock(&g_state.lock);
     g_state.profiles[slot] = p;
     /* Every pad running this slot picks the new profile up on its next sync. */
     for (int pad = 0; pad < DSPLUS_MAX_PADS; pad++) {
@@ -1560,7 +1660,7 @@ static void handle_save(int fd, int blen, const char *query,
             g_state.pending_apply_mask |= (1u << pad);
     }
     g_state.rev++;
-    pthread_mutex_unlock(&g_state.lock);
+    dsplus_mutex_unlock(&g_state.lock);
 
     DSPLUS_LOG("webui save slot=%d bytes=%d cross->%d circle->%d",
                slot, blen, (int)p.remap[DSPLUS_BTN_CROSS],
@@ -1579,7 +1679,7 @@ static void handle_save(int fd, int blen, const char *query,
  * signals is not a measurement. Buffers are per pad, so switching P1/P2 never
  * mixes two controllers. This is UI state only: no controller transaction.
  */
-static void handle_circ(int fd, int blen, const dsplus_req_ctx_t *ctx)
+static void handle_circ(dsplus_sock_t fd, int blen, const dsplus_req_ctx_t *ctx)
 {
     char op[16];
     char src[16];
@@ -1610,7 +1710,7 @@ static void handle_circ(int fd, int blen, const dsplus_req_ctx_t *ctx)
         }
     }
 
-    pthread_mutex_lock(&g_state.lock);
+    dsplus_mutex_lock(&g_state.lock);
 
     view = g_state.view_pad;
     if (view < 0 || view >= DSPLUS_MAX_PADS)
@@ -1632,7 +1732,7 @@ static void handle_circ(int fd, int blen, const dsplus_req_ctx_t *ctx)
     on = g_state.circ_on[view];
     use_out = g_state.circ_out[view];
 
-    pthread_mutex_unlock(&g_state.lock);
+    dsplus_mutex_unlock(&g_state.lock);
 
     snprintf(g_json, sizeof(g_json), "{\"ok\":true,\"on\":%s,\"src\":\"%s\"}",
              on ? "true" : "false", use_out ? "out" : "raw");
@@ -1640,7 +1740,7 @@ static void handle_circ(int fd, int blen, const dsplus_req_ctx_t *ctx)
     respond_json(fd, 200, "OK", g_json);
 }
 
-static void handle_reset(int fd, int blen, const char *query,
+static void handle_reset(dsplus_sock_t fd, int blen, const char *query,
                          const dsplus_req_ctx_t *ctx)
 {
     int slot;
@@ -1660,7 +1760,7 @@ static void handle_reset(int fd, int blen, const char *query,
         return;
     }
 
-    pthread_mutex_lock(&g_state.lock);
+    dsplus_mutex_lock(&g_state.lock);
     g_state.profiles[slot] = p;
     /* Every pad running this slot picks the defaults up on its next sync. */
     for (int pad = 0; pad < DSPLUS_MAX_PADS; pad++) {
@@ -1668,7 +1768,7 @@ static void handle_reset(int fd, int blen, const char *query,
             g_state.pending_apply_mask |= (1u << pad);
     }
     g_state.rev++;
-    pthread_mutex_unlock(&g_state.lock);
+    dsplus_mutex_unlock(&g_state.lock);
 
     DSPLUS_LOG("webui reset slot=%d", slot);
 
@@ -1683,7 +1783,7 @@ static void handle_reset(int fd, int blen, const char *query,
  * stops the listener, so the input loop sees the request in its own loop
  * condition and runs the normal exit path (vpad close, ugen close, pid file).
  */
-static void handle_shutdown(int fd)
+static void handle_shutdown(dsplus_sock_t fd)
 {
     DSPLUS_LOG("webui: shutdown requested via HTTP");
 
@@ -1720,7 +1820,7 @@ static dsplus_cal_op_t cal_op_from_text(const char *name)
 }
 #endif
 
-static void handle_calibrate(int fd, int blen, const dsplus_req_ctx_t *ctx)
+static void handle_calibrate(dsplus_sock_t fd, int blen, const dsplus_req_ctx_t *ctx)
 {
 #if !DSPLUS_ENABLE_NVS_CAL
     (void)blen;
@@ -1768,7 +1868,7 @@ static void handle_calibrate(int fd, int blen, const dsplus_req_ctx_t *ctx)
         return;
     }
 
-    pthread_mutex_lock(&g_state.lock);
+    dsplus_mutex_lock(&g_state.lock);
 
     view = g_state.view_pad;
     if (view < 0 || view >= DSPLUS_MAX_PADS)
@@ -1791,7 +1891,7 @@ static void handle_calibrate(int fd, int blen, const dsplus_req_ctx_t *ctx)
         g_state.rev++;
     }
 
-    pthread_mutex_unlock(&g_state.lock);
+    dsplus_mutex_unlock(&g_state.lock);
 
     if (!connected) {
         log_400(ctx, "calibration without a controller");
@@ -1822,8 +1922,13 @@ static void handle_calibrate(int fd, int blen, const dsplus_req_ctx_t *ctx)
 
 /* ---- One connection ----------------------------------------------------- */
 
-static void set_timeouts(int fd)
+static void set_timeouts(dsplus_sock_t fd)
 {
+#ifdef _WIN32
+    DWORD ms = (DWORD)(DSPLUS_WEBUI_TIMEOUT_SEC * 1000);
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, (const char *)&ms, sizeof(ms));
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, (const char *)&ms, sizeof(ms));
+#else
     struct timeval tv;
 
     tv.tv_sec = DSPLUS_WEBUI_TIMEOUT_SEC;
@@ -1834,9 +1939,10 @@ static void set_timeouts(int fd)
      * and only for two seconds per blocking call. */
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
     setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+#endif
 }
 
-static void handle_client(int fd)
+static void handle_client(dsplus_sock_t fd)
 {
     int used = 0;
     int header_end = -1;
@@ -1845,6 +1951,11 @@ static void handle_client(int fd)
         if (used >= DSPLUS_WEBUI_REQ_MAX - 1)
             break;
 
+#ifdef _WIN32
+        int n = recv(fd, g_req + used, DSPLUS_WEBUI_REQ_MAX - 1 - used, 0);
+        if (n < 0)
+            return;
+#else
         ssize_t n = recv(fd, g_req + used,
                          (size_t)(DSPLUS_WEBUI_REQ_MAX - 1 - used), 0);
         if (n < 0) {
@@ -1852,6 +1963,7 @@ static void handle_client(int fd)
                 continue;
             return;
         }
+#endif
         if (n == 0)
             break;
 
@@ -1917,6 +2029,11 @@ static void handle_client(int fd)
     /* A POST can arrive as several TCP segments: keep reading until the
      * whole advertised body is here, never stopping at the first chunk. */
     while (have < need) {
+#ifdef _WIN32
+        int n = recv(fd, g_body + have, need - have, 0);
+        if (n <= 0)
+            break;
+#else
         ssize_t n = recv(fd, g_body + have, (size_t)(need - have), 0);
         if (n < 0) {
             if (errno == EINTR)
@@ -1925,6 +2042,7 @@ static void handle_client(int fd)
         }
         if (n == 0)
             break;
+#endif
         have += (int)n;
     }
 
@@ -1998,6 +2116,11 @@ static void handle_client(int fd)
         return;
     }
 
+    if (is_post && strcmp(target, "/api/testlock") == 0) {
+        handle_testlock(fd, have, &ctx);
+        return;
+    }
+
     if (is_post && strcmp(target, "/api/select") == 0) {
         handle_select(fd, have, qs, &ctx);
         return;
@@ -2063,53 +2186,74 @@ static void handle_client(int fd)
 
 /* ---- Server thread ------------------------------------------------------ */
 
-static int listen_socket(uint16_t port)
+static dsplus_sock_t listen_socket(uint16_t port)
 {
-    int fd = socket(AF_INET, SOCK_STREAM, 0);
-    if (fd < 0) {
-        DSPLUS_LOG("webui: socket() failed errno=%d", errno);
-        return -1;
+    dsplus_sock_t fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd == DSPLUS_INVALID_SOCK) {
+        DSPLUS_LOG("webui: socket() failed");
+        return DSPLUS_INVALID_SOCK;
     }
 
     int on = 1;
-    if (setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on)) != 0)
-        DSPLUS_LOG("webui: SO_REUSEADDR failed errno=%d", errno);
+    if (setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, (const char *)&on,
+                   sizeof(on)) != 0)
+        DSPLUS_LOG("webui: SO_REUSEADDR failed");
 
     struct sockaddr_in addr;
     memset(&addr, 0, sizeof(addr));
     addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    addr.sin_addr.s_addr = htonl(g_cfg_lan ? INADDR_ANY : INADDR_LOOPBACK);
     addr.sin_port = htons(port);
 
     if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
-        DSPLUS_LOG("webui: bind 0.0.0.0:%d failed errno=%d",
-                   (int)port, errno);
-        close(fd);
-        return -1;
+        DSPLUS_LOG("webui: bind %s:%d failed",
+                   g_cfg_lan ? "0.0.0.0" : "127.0.0.1", (int)port);
+        dsplus_sock_close(fd);
+        return DSPLUS_INVALID_SOCK;
     }
 
     if (listen(fd, 4) != 0) {
-        DSPLUS_LOG("webui: listen failed errno=%d", errno);
-        close(fd);
-        return -1;
+        DSPLUS_LOG("webui: listen failed");
+        dsplus_sock_close(fd);
+        return DSPLUS_INVALID_SOCK;
     }
 
     return fd;
 }
 
+#ifdef _WIN32
+static unsigned __stdcall server_thread(void *arg)
+#else
 static void *server_thread(void *arg)
+#endif
 {
     (void)arg;
 
-    g_listen_fd = listen_socket(DSPLUS_WEBUI_PORT);
-    if (g_listen_fd < 0) {
+    g_listen_fd = listen_socket(g_cfg_port);
+    if (g_listen_fd == DSPLUS_INVALID_SOCK) {
         DSPLUS_LOG("webui: local UI disabled, input path unaffected");
+#ifdef _WIN32
+        return 0;
+#else
         return NULL;
+#endif
     }
 
-    DSPLUS_LOG("webui listening on http://0.0.0.0:%d", (int)DSPLUS_WEBUI_PORT);
+    DSPLUS_LOG("webui listening on http://%s:%d",
+               g_cfg_lan ? "0.0.0.0" : "127.0.0.1", (int)g_cfg_port);
 
     while (!g_stop) {
+#ifdef _WIN32
+        fd_set rfds;
+        struct timeval tv;
+        FD_ZERO(&rfds);
+        FD_SET(g_listen_fd, &rfds);
+        tv.tv_sec = 0;
+        tv.tv_usec = DSPLUS_WEBUI_POLL_MS * 1000;
+        int pr = select(0, &rfds, NULL, NULL, &tv);
+        if (pr <= 0)
+            continue;
+#else
         struct pollfd pfd;
 
         pfd.fd = g_listen_fd;
@@ -2126,14 +2270,17 @@ static void *server_thread(void *arg)
             continue;
         if (!(pfd.revents & POLLIN))
             continue;
+#endif
 
         struct sockaddr_in peer;
         socklen_t plen = (socklen_t)sizeof(peer);
 
-        int cfd = accept(g_listen_fd, (struct sockaddr *)&peer, &plen);
-        if (cfd < 0) {
+        dsplus_sock_t cfd = accept(g_listen_fd, (struct sockaddr *)&peer, &plen);
+        if (cfd == DSPLUS_INVALID_SOCK) {
+#ifndef _WIN32
             if (errno == EINTR)
                 continue;
+#endif
             if (g_stop)
                 break;
             continue;
@@ -2147,21 +2294,26 @@ static void *server_thread(void *arg)
          * over one segment, so turn it off for every client. */
         {
             int one = 1;
-            setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+            setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, (const char *)&one,
+                       sizeof(one));
         }
 
         handle_client(cfd);
-        shutdown(cfd, SHUT_RDWR);
-        close(cfd);
+        dsplus_sock_shutdown(cfd);
+        dsplus_sock_close(cfd);
     }
 
-    if (g_listen_fd >= 0) {
-        close(g_listen_fd);
-        g_listen_fd = -1;
+    if (g_listen_fd != DSPLUS_INVALID_SOCK) {
+        dsplus_sock_close(g_listen_fd);
+        g_listen_fd = DSPLUS_INVALID_SOCK;
     }
 
     DSPLUS_LOG("webui: listener closed");
+#ifdef _WIN32
+    return 0;
+#else
     return NULL;
+#endif
 }
 
 /* ---- Lifecycle ---------------------------------------------------------- */
@@ -2171,7 +2323,7 @@ int dsplus_webui_start(void)
     if (g_started)
         return 0;
 
-    pthread_mutex_init(&g_state.lock, NULL);
+    dsplus_mutex_init(&g_state.lock);
 
     memset(g_state.tel, 0, sizeof(g_state.tel));
 
@@ -2217,25 +2369,56 @@ int dsplus_webui_start(void)
     g_state.view_pad = 0;
     g_state.rev = 0;
     g_state.slot_haptic = haptic_settings_load();
+    if (g_state.vpad_mode[0] == '\0')
+        snprintf(g_state.vpad_mode, sizeof(g_state.vpad_mode), "%s",
+#ifdef _WIN32
+                 "workbench"
+#else
+                 "ps5_hid"
+#endif
+        );
 
     for (int pad = 0; pad < DSPLUS_MAX_PADS; pad++) {
         g_state.circ_on[pad] = false;
         g_state.circ_out[pad] = false;
+        g_state.pending_testlock[pad] = false;
+        g_state.pending_testlock_val[pad] = false;
         memset(g_state.circ_ls[pad], 0, sizeof(g_state.circ_ls[pad]));
         memset(g_state.circ_rs[pad], 0, sizeof(g_state.circ_rs[pad]));
     }
 
+#ifdef _WIN32
+    {
+        WSADATA wsa;
+        if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
+            DSPLUS_LOG("webui: WSAStartup failed");
+            return -1;
+        }
+        g_wsa_up = true;
+    }
+#else
     /* A dropped browser connection must not raise SIGPIPE and take the whole
      * payload down with it. */
     signal(SIGPIPE, SIG_IGN);
+#endif
 
     g_stop = 0;
     g_shutdown_req = 0;
 
+#ifdef _WIN32
+    g_thread = (HANDLE)_beginthreadex(NULL, 0, server_thread, NULL, 0, NULL);
+    if (!g_thread) {
+        DSPLUS_LOG("webui: cannot create server thread");
+        WSACleanup();
+        g_wsa_up = false;
+        return -1;
+    }
+#else
     if (pthread_create(&g_thread, NULL, server_thread, NULL) != 0) {
         DSPLUS_LOG("webui: cannot create server thread errno=%d", errno);
         return -1;
     }
+#endif
 
     g_started = true;
     return 0;
@@ -2248,12 +2431,22 @@ void dsplus_webui_stop(void)
 
     g_stop = 1;
 
-    /* Wake a blocked poll()/accept() right away; the thread closes the socket
-     * itself so the descriptor is never closed under it. */
-    if (g_listen_fd >= 0)
-        shutdown(g_listen_fd, SHUT_RDWR);
+    /* Wake a blocked poll()/select()/accept() right away; the thread closes the
+     * socket itself so the descriptor is never closed under it. */
+    if (g_listen_fd != DSPLUS_INVALID_SOCK)
+        dsplus_sock_shutdown(g_listen_fd);
 
+#ifdef _WIN32
+    WaitForSingleObject(g_thread, 3000);
+    CloseHandle(g_thread);
+    g_thread = NULL;
+    if (g_wsa_up) {
+        WSACleanup();
+        g_wsa_up = false;
+    }
+#else
     pthread_join(g_thread, NULL);
+#endif
     g_started = false;
 }
 
@@ -2264,7 +2457,7 @@ bool dsplus_webui_shutdown_requested(void)
 
 bool dsplus_webui_is_listening(void)
 {
-    return g_listen_fd >= 0;
+    return g_listen_fd != DSPLUS_INVALID_SOCK;
 }
 
 void dsplus_webui_bump_rev(void)
@@ -2272,9 +2465,9 @@ void dsplus_webui_bump_rev(void)
     if (!g_started)
         return;
 
-    pthread_mutex_lock(&g_state.lock);
+    dsplus_mutex_lock(&g_state.lock);
     g_state.rev++;
-    pthread_mutex_unlock(&g_state.lock);
+    dsplus_mutex_unlock(&g_state.lock);
 }
 
 void dsplus_webui_publish_pad(int pad, const dsplus_transform_t *t,
@@ -2285,7 +2478,7 @@ void dsplus_webui_publish_pad(int pad, const dsplus_transform_t *t,
     if (pad < 0 || pad >= DSPLUS_MAX_PADS)
         return;
 
-    pthread_mutex_lock(&g_state.lock);
+    dsplus_mutex_lock(&g_state.lock);
 
     /* The per-frame snapshot never carries calibration status: that belongs
      * to dsplus_webui_cal_done() and the queued request, so it is copied
@@ -2328,7 +2521,7 @@ void dsplus_webui_publish_pad(int pad, const dsplus_transform_t *t,
                 g_state.active_slot = t->slot;
         }
     }
-    pthread_mutex_unlock(&g_state.lock);
+    dsplus_mutex_unlock(&g_state.lock);
 }
 
 int dsplus_webui_take_cal(dsplus_cal_op_t *op_out, bool *permanent_out)
@@ -2338,7 +2531,7 @@ int dsplus_webui_take_cal(dsplus_cal_op_t *op_out, bool *permanent_out)
     if (!g_started)
         return -1;
 
-    pthread_mutex_lock(&g_state.lock);
+    dsplus_mutex_lock(&g_state.lock);
 
     for (int pad = 0; pad < DSPLUS_MAX_PADS; pad++) {
         if (g_state.pending_cal[pad] == DSPLUS_CAL_OP_NONE)
@@ -2364,7 +2557,7 @@ int dsplus_webui_take_cal(dsplus_cal_op_t *op_out, bool *permanent_out)
         break;
     }
 
-    pthread_mutex_unlock(&g_state.lock);
+    dsplus_mutex_unlock(&g_state.lock);
     return got;
 }
 
@@ -2376,7 +2569,7 @@ void dsplus_webui_cal_done(int pad, bool ok, const char *stage, const char *msg,
     if (pad < 0 || pad >= DSPLUS_MAX_PADS)
         return;
 
-    pthread_mutex_lock(&g_state.lock);
+    dsplus_mutex_lock(&g_state.lock);
 
     g_state.tel[pad].cal_busy = false;
     g_state.tel[pad].cal_ok = ok;
@@ -2393,7 +2586,7 @@ void dsplus_webui_cal_done(int pad, bool ok, const char *stage, const char *msg,
     }
 
     g_state.rev++;
-    pthread_mutex_unlock(&g_state.lock);
+    dsplus_mutex_unlock(&g_state.lock);
 }
 
 void dsplus_webui_sync_pad(int pad, dsplus_transform_t *t)
@@ -2403,7 +2596,7 @@ void dsplus_webui_sync_pad(int pad, dsplus_transform_t *t)
     if (pad < 0 || pad >= DSPLUS_MAX_PADS)
         return;
 
-    pthread_mutex_lock(&g_state.lock);
+    dsplus_mutex_lock(&g_state.lock);
 
     if (g_state.pending_select[pad] >= 0) {
         int slot = g_state.pending_select[pad];
@@ -2421,7 +2614,7 @@ void dsplus_webui_sync_pad(int pad, dsplus_transform_t *t)
             t->profile = g_state.profiles[t->slot];
     }
 
-    pthread_mutex_unlock(&g_state.lock);
+    dsplus_mutex_unlock(&g_state.lock);
 }
 
 uint32_t dsplus_webui_take_rebind_mask(void)
@@ -2431,10 +2624,10 @@ uint32_t dsplus_webui_take_rebind_mask(void)
     if (!g_started)
         return 0;
 
-    pthread_mutex_lock(&g_state.lock);
+    dsplus_mutex_lock(&g_state.lock);
     mask = g_state.pending_rebind_mask;
     g_state.pending_rebind_mask = 0;
-    pthread_mutex_unlock(&g_state.lock);
+    dsplus_mutex_unlock(&g_state.lock);
 
     return mask;
 }
@@ -2447,7 +2640,7 @@ bool dsplus_webui_take_rumble(int pad, uint8_t *left, uint8_t *right,
     if (!g_started || pad < 0 || pad >= DSPLUS_MAX_PADS)
         return false;
 
-    pthread_mutex_lock(&g_state.lock);
+    dsplus_mutex_lock(&g_state.lock);
 
     pending = g_state.pending_rumble[pad];
     if (pending) {
@@ -2460,7 +2653,7 @@ bool dsplus_webui_take_rumble(int pad, uint8_t *left, uint8_t *right,
         g_state.pending_rumble[pad] = false;
     }
 
-    pthread_mutex_unlock(&g_state.lock);
+    dsplus_mutex_unlock(&g_state.lock);
 
     return pending;
 }
@@ -2472,7 +2665,7 @@ bool dsplus_webui_take_preview(int pad, dsplus_preview_t *out)
     if (!g_started || pad < 0 || pad >= DSPLUS_MAX_PADS || !out)
         return false;
 
-    pthread_mutex_lock(&g_state.lock);
+    dsplus_mutex_lock(&g_state.lock);
 
     pending = g_state.pending_preview[pad];
     if (pending) {
@@ -2480,7 +2673,7 @@ bool dsplus_webui_take_preview(int pad, dsplus_preview_t *out)
         g_state.pending_preview[pad] = false;
     }
 
-    pthread_mutex_unlock(&g_state.lock);
+    dsplus_mutex_unlock(&g_state.lock);
 
     return pending;
 }
@@ -2492,11 +2685,30 @@ bool dsplus_webui_slot_haptic_enabled(void)
     if (!g_started)
         return true;
 
-    pthread_mutex_lock(&g_state.lock);
+    dsplus_mutex_lock(&g_state.lock);
     on = g_state.slot_haptic;
-    pthread_mutex_unlock(&g_state.lock);
+    dsplus_mutex_unlock(&g_state.lock);
 
     return on;
+}
+
+bool dsplus_webui_take_testlock(int pad, bool *on_out)
+{
+    bool pending;
+
+    if (!g_started || pad < 0 || pad >= DSPLUS_MAX_PADS)
+        return false;
+
+    dsplus_mutex_lock(&g_state.lock);
+    pending = g_state.pending_testlock[pad];
+    if (pending) {
+        if (on_out)
+            *on_out = g_state.pending_testlock_val[pad];
+        g_state.pending_testlock[pad] = false;
+    }
+    dsplus_mutex_unlock(&g_state.lock);
+
+    return pending;
 }
 
 

@@ -126,7 +126,20 @@ typedef struct {
 
     uint64_t frames;
     uint16_t poll_hz;
+
+    /* v1.7 per-pad hardware Test Lock: when true, the virtual pad receives
+     * neutral frames while full live telemetry keeps streaming to the UI. */
+    bool     test_lock;
+    uint32_t test_lock_rem_ms;
 } dsplus_telemetry_t;
+
+/* Optional pre-start config (port and bind address). Defaults: 8899, LAN on
+ * PS5, localhost on Windows unless --lan is passed. */
+void dsplus_webui_configure(uint16_t port, bool bind_lan);
+
+/* Set the active virtual-pad mode label ("ps5_hid", "vigem_x360", "workbench")
+ * exposed in /api/state and /api/live. */
+void dsplus_webui_set_vpad_mode(const char *mode);
 
 /* Create the shared state, load all four slots and start the server thread.
  * Returns 0 when the thread was created; a bind failure is reported from the
@@ -209,5 +222,9 @@ bool dsplus_webui_take_preview(int pad, dsplus_preview_t *out);
 /* v1.6 global slot-switch haptic pulse preference (default true), persisted in
  * /data/dualsenseplus/settings.cfg alongside toasts_enabled. */
 bool dsplus_webui_slot_haptic_enabled(void);
+
+/* v1.7 pop a queued POST /api/testlock request for `pad`. Returns true when
+ * one was pending and writes the desired state to *on_out. */
+bool dsplus_webui_take_testlock(int pad, bool *on_out);
 
 #endif /* DSPLUS_WEBUI_H */

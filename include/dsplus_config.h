@@ -11,7 +11,13 @@
 #ifndef DSPLUS_CONFIG_H
 #define DSPLUS_CONFIG_H
 
+#ifndef _WIN32
 #include <ps5/klog.h>
+#else
+#define klog_puts(s) ((void)(s))
+#endif
+
+#include "dsplus_platform.h"
 
 /* ---- Identity (do not vary: the log prefix is how the PS5 side is grepped) */
 
@@ -68,6 +74,12 @@
  * reaches ShellUI or nxHENPS5's DebugMenu : CEX shortcut. */
 #define DSPLUS_PROFILE_COMBO_NAME   "L3 + R3"
 #define DSPLUS_PROFILE_HOLD_MS      1000
+
+/* v1.7 Hardware Test Lock: hold CREATE + OPTIONS for 800 ms to mute virtual
+ * pad output while keeping live telemetry/circularity active; auto-unlocks
+ * after 15 s of controller inactivity. */
+#define DSPLUS_TEST_LOCK_HOLD_MS    800
+#define DSPLUS_TEST_LOCK_IDLE_MS    15000
 
 /* Feature report transactions are abandoned after this long; the device
  * handle is then poisoned until the next reconnect. */
